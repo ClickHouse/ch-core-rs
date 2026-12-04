@@ -465,7 +465,8 @@ upload call.
   flag. `Query::with_setting_kind` also accepts `SettingKind::Optional` for
   unflagged settings and `SettingKind::Custom` for user-defined settings.
   At `v26.8.1.2041-lts`, `BaseSettings::read` (`src/Core/BaseSettings.h`)
-  skips unknown unflagged names and rejects unknown important names.
+  skips unknown unflagged names, including names with a custom settings
+  prefix, and rejects unknown important names.
   With `SettingKind::Optional`, an invalid value for a known setting or a
   constraint violation still fails the query and retires the connection.
   With `SettingKind::Custom`, names that are not builtin settings must use a

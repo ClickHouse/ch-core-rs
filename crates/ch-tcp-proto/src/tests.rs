@@ -2883,6 +2883,17 @@ fn query_debug_redacts_parameter_values() {
 }
 
 #[test]
+fn query_debug_redacts_custom_setting_values() {
+    let query = Query::new("SELECT 13")
+        .with_setting_kind("SQL_token", "secret_13", SettingKind::Custom)
+        .with_setting_kind("max_threads", "79", SettingKind::Optional);
+    let debug = format!("{query:?}");
+    assert!(!debug.contains("secret_13"));
+    assert!(debug.contains("SQL_token"));
+    assert!(debug.contains("\"79\""));
+}
+
+#[test]
 fn terminal_query_exceptions_fail_the_connection() {
     for code in [99, 101, 702, 720, 749] {
         let mut engine = ready_engine();

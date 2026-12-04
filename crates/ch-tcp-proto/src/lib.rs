@@ -212,9 +212,10 @@ pub enum SettingKind {
     /// Sends the `IMPORTANT` flag. ClickHouse rejects unknown setting names.
     #[default]
     Important,
-    /// Sends no flags. ClickHouse skips unknown names. An invalid value for
-    /// a known setting or a constraint violation still fails the query and
-    /// retires the connection. See [`Event::Exception`].
+    /// Sends no flags. ClickHouse skips unknown names, including names with a
+    /// custom settings prefix, so send those as [`SettingKind::Custom`]. An
+    /// invalid value for a known setting or a constraint violation still
+    /// fails the query and retires the connection. See [`Event::Exception`].
     Optional,
     /// Sends the `CUSTOM` flag and encodes the raw string as a String Field
     /// dump. Names that are not builtin settings must use a server-configured
@@ -365,6 +366,14 @@ impl Query {
 
 impl fmt::Debug for Query {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let settings: Vec<_> = self
+            .settings
+            .iter()
+            .map(|(name, value, kind)| match kind {
+                SettingKind::Custom => (name.as_str(), "<redacted>", *kind),
+                _ => (name.as_str(), value.as_str(), *kind),
+            })
+            .collect();
         formatter
             .debug_struct("Query")
             .field("sql", &self.sql)
@@ -376,7 +385,7 @@ impl fmt::Debug for Query {
             )
             .field("os_user", &self.os_user)
             .field("hostname", &self.hostname)
-            .field("settings", &self.settings)
+            .field("settings", &settings)
             .field("parameters", &"<redacted>")
             .finish()
     }
