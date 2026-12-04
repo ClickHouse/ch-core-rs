@@ -365,6 +365,20 @@ output, decodes the result with core, and replays every split, bytewise input,
 and seeded random chunking without sockets. The new captures must be generated
 and these replays must pass before accepting the SELECT slice.
 
+With `custom_settings_prefixes` set to `SQL_`, capture the separate wire
+settings exchange with:
+
+```sh
+no_proxy=127.0.0.1 NO_PROXY=127.0.0.1 python3 -B scripts/gen_tcp_query_fixtures.py --wire-settings-only
+```
+
+The `wire_settings` exchange was captured on 2026-12-04. Its sidecar
+`tcp_query_wire_settings_rev54460.json` records the server version, source tag,
+configured prefix, SQL, and setting kinds and flags. The request sends an
+unknown setting with flags 0 and `SQL_x` with flag 2. The server skips the
+unknown setting and restores the quoted Custom value as a String containing
+a quote and a backslash.
+
 Confirmed source at `v26.8.1.2041-lts`:
 `src/Client/Connection.cpp::sendQuery`,
 `src/Interpreters/ClientInfo.cpp::write/read`,
@@ -376,9 +390,9 @@ Confirmed source at `v26.8.1.2041-lts`:
 `src/Server/TCPHandler.cpp::sendData/sendTotals/sendExtremes/initLogsBlockOutput/initProfileEventsBlockOutput`,
 `src/IO/Progress.cpp::ProgressValues::write`, and
 `src/QueryPipeline/ProfileInfo.cpp::write`.
-Settings flags are VarUInt IMPORTANT, value 1, and parameter flags are CUSTOM,
-value 2. Log and ProfileEvents use revision-54460 Native framing, including
-BlockInfo.
+Settings flags are VarUInt. The existing captures use IMPORTANT, value 1.
+Parameter flags are CUSTOM, value 2. Log and ProfileEvents use revision-54460
+Native framing, including BlockInfo.
 
 ## Revision 54460 compressed SELECT capture workflow
 

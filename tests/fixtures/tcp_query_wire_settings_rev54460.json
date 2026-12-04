@@ -1,0 +1,34 @@
+{
+  "captured_on": "2026-12-04",
+  "server_version": "26.8.1.2041",
+  "source_tag": "v26.8.1.2041-lts",
+  "custom_settings_prefixes": "SQL_",
+  "sql": "SELECT getSettingOrDefault('unknown_setting_13', 'absent') AS optional, getSetting('SQL_x') AS custom",
+  "settings": [
+    {
+      "name": "send_profile_events",
+      "flags": 1,
+      "kind": "Important"
+    },
+    {
+      "name": "send_logs_level",
+      "flags": 1,
+      "kind": "Important"
+    },
+    {
+      "name": "log_queries",
+      "flags": 1,
+      "kind": "Important"
+    },
+    {
+      "name": "unknown_setting_13",
+      "flags": 0,
+      "kind": "Optional"
+    },
+    {
+      "name": "SQL_x",
+      "flags": 2,
+      "kind": "Custom"
+    }
+  ]
+}

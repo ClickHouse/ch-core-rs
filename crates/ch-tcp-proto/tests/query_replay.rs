@@ -3,7 +3,7 @@
 use ch_core_rs::column::Column;
 use ch_core_rs::native::decode::DecodeOptions;
 use ch_core_rs::native::stream_decoder::StreamDecoder;
-use ch_tcp_proto::{ClientHello, Connection, Event, Query, State};
+use ch_tcp_proto::{ClientHello, Connection, Event, Query, SettingKind, State};
 
 const HELLO: &[u8] =
     include_bytes!("../../../tests/fixtures/tcp_handshake_server_hello_rev54460.packet");
@@ -113,6 +113,11 @@ const CAPTURES: &[Capture] = &[
         "SELECT {items:Array(String)} AS a, {missing:Nullable(String)} AS n"
     ),
 ];
+const WIRE_SETTINGS: Capture = capture!(
+    "wire_settings",
+    "SELECT getSettingOrDefault('unknown_setting_13', 'absent') AS optional, \
+     getSetting('SQL_x') AS custom"
+);
 
 /// Looks a capture up by label, so adding a capture never shifts another.
 fn capture(label: &str) -> &'static Capture {
@@ -172,6 +177,11 @@ fn start(connection: &mut Connection, capture: &Capture) {
             query = query
                 .with_parameter("items", "['user_1','it\\'s']")
                 .with_parameter("missing", "\\N")
+        }
+        "wire_settings" => {
+            query = query
+                .with_setting_kind("unknown_setting_13", "13", SettingKind::Optional)
+                .with_setting_kind("SQL_x", "it's a\\b", SettingKind::Custom);
         }
         _ => {}
     }
@@ -400,6 +410,35 @@ fn real_select_streams_replay_at_every_split_bytewise_and_randomly() {
             // `\N` for Nullable(String) is NULL, not the string "\N".
             assert_eq!(block.columns[1].null_count(), 1);
         }
+    }
+}
+
+#[test]
+fn real_optional_and_custom_settings_replay() {
+    let capture = &WIRE_SETTINGS;
+    let expected = replay(capture, []);
+    assert!(matches!(expected.last(), Some(Event::EndOfStream)));
+    for split in 0..=capture.response.len() {
+        assert_eq!(replay(capture, [split]), expected, "split {split}");
+    }
+    let data = native_bytes(&expected);
+    assert_eq!(data, capture.native);
+    let mut options = DecodeOptions::default();
+    options.protocol_revision = 54_460;
+    let mut decoder = StreamDecoder::new(options);
+    let blocks = decoder.feed(&data).unwrap();
+    decoder.finish().unwrap();
+    let mut rows = blocks.iter().filter(|block| block.num_rows > 0);
+    let row = rows.next().expect("wire settings result block");
+    assert!(rows.next().is_none());
+    assert_eq!(row.num_rows, 1);
+    assert_eq!(row.columns.len(), 2);
+    for (column, value) in row.columns.iter().zip(["absent", "it's a\\b"]) {
+        let Column::Utf8(column) = column else {
+            panic!("wire setting result did not decode as String");
+        };
+        assert_eq!(column.offsets, [0, value.len() as i32]);
+        assert_eq!(column.data, value.as_bytes());
     }
 }
 

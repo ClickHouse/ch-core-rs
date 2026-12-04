@@ -3,6 +3,11 @@ use ch_core_rs::compression::{compress_lz4_frame, decompress_frame};
 
 const EXCEPTION_FAILED: State = State::Failed(FailureKind::ServerException);
 const PROTOCOL_FAILED: State = State::Failed(FailureKind::Protocol);
+const SETTING_KINDS: [SettingKind; 3] = [
+    SettingKind::Important,
+    SettingKind::Optional,
+    SettingKind::Custom,
+];
 
 fn client_hello() -> ClientHello {
     ClientHello::new("ch-core-test", "default")
@@ -986,6 +991,49 @@ fn framed_array_string_block(elements: usize, string_length: usize) -> Vec<u8> {
         bytes.resize(bytes.len() + string_length, b'x');
     }
     bytes
+}
+
+#[test]
+fn query_setting_flags_and_values_are_encoded_per_entry() {
+    let value = "it's a\\b";
+    let mut engine = ready_engine();
+    engine
+        .query(
+            Query::new("SELECT 13")
+                .with_setting_kind("important_13", value, SettingKind::Important)
+                .with_setting_kind("optional_13", value, SettingKind::Optional)
+                .with_setting_kind("custom_13", value, SettingKind::Custom)
+                .with_setting_kind("custom_empty", "", SettingKind::Custom)
+                .with_setting_kind("custom_text", "\0\n\u{e9}", SettingKind::Custom),
+        )
+        .unwrap();
+    let output = engine.take_output();
+    let suffix = b"\x0cimportant_13\x01\x08it's a\\b\
+                   \x0boptional_13\x00\x08it's a\\b\
+                   \x09custom_13\x02\x0c'it\\'s a\\\\b'\
+                   \x0ccustom_empty\x02\x02''\
+                   \x0bcustom_text\x02\x08'\\0\\n\xc3\xa9'\
+                   \x00\x00\x02\x00\x09SELECT 13\
+                   \x00\x02\x00";
+    assert!(output
+        .strip_suffix(EMPTY_NATIVE_BLOCK)
+        .unwrap()
+        .ends_with(suffix));
+}
+
+#[test]
+fn legacy_query_setting_matches_explicit_important() {
+    assert_eq!(SettingKind::default(), SettingKind::Important);
+    let query = Query::new("SELECT 13");
+    let mut legacy = ready_engine();
+    legacy
+        .query(query.clone().with_setting("log_comment", "it's a\\b"))
+        .unwrap();
+    let mut explicit = ready_engine();
+    explicit
+        .query(query.with_setting_kind("log_comment", "it's a\\b", SettingKind::Important))
+        .unwrap();
+    assert_eq!(legacy.take_output(), explicit.take_output());
 }
 
 #[test]
@@ -2835,6 +2883,17 @@ fn query_debug_redacts_parameter_values() {
 }
 
 #[test]
+fn query_debug_redacts_custom_setting_values() {
+    let query = Query::new("SELECT 13")
+        .with_setting_kind("SQL_token", "secret_13", SettingKind::Custom)
+        .with_setting_kind("max_threads", "79", SettingKind::Optional);
+    let debug = format!("{query:?}");
+    assert!(!debug.contains("secret_13"));
+    assert!(debug.contains("SQL_token"));
+    assert!(debug.contains("\"79\""));
+}
+
+#[test]
 fn terminal_query_exceptions_fail_the_connection() {
     for code in [99, 101, 702, 720, 749] {
         let mut engine = ready_engine();
@@ -2846,22 +2905,22 @@ fn terminal_query_exceptions_fail_the_connection() {
     }
 }
 
-/// Invalid known values and unknown names can both fail while Settings are
-/// read before the query context exists. The Exception is the first query
-/// response, and the server closes the connection after sending it.
+/// Setting errors can close the connection before the query context exists.
 #[test]
 fn first_exception_after_wire_settings_is_terminal_at_every_split() {
-    for (code, message) in [
-        (27, b"Cannot parse max_threads".as_slice()),
-        (115, b"Unknown setting 'unknown_setting_13'".as_slice()),
-        (212, b"Setting value is too large".as_slice()),
-        (467, b"Setting value is invalid".as_slice()),
+    for (name, kind, code) in [
+        ("max_threads", SettingKind::Important, 27),
+        ("unknown_setting_13", SettingKind::Important, 115),
+        ("max_threads", SettingKind::Important, 212),
+        ("max_threads", SettingKind::Important, 467),
+        ("max_threads", SettingKind::Optional, 27),
+        ("max_threads", SettingKind::Custom, 27),
     ] {
-        let response = exception(code, b"DB::Exception", message, b"", 0);
+        let response = exception(code, b"DB::Exception", b"setting rejected", b"", 0);
         for split in 0..=response.len() {
             let mut engine = ready_engine();
             engine
-                .query(Query::new("SELECT 13").with_setting("max_threads", "invalid"))
+                .query(Query::new("SELECT 13").with_setting_kind(name, "invalid", kind))
                 .unwrap();
             engine.feed(&[]).unwrap();
             engine.feed(&response[..split]).unwrap();
@@ -2871,7 +2930,7 @@ fn first_exception_after_wire_settings_is_terminal_at_every_split() {
             assert_eq!(
                 engine.state(),
                 EXCEPTION_FAILED,
-                "code {code} split {split}"
+                "{kind:?} code {code} split {split}"
             );
             assert!(matches!(
                 events(&mut engine).as_slice(),
@@ -2981,26 +3040,28 @@ fn consecutive_queries_reset_settings_and_first_packet_state() {
 #[test]
 fn consecutive_queries_reset_sent_settings_state() {
     let response = exception(62, b"DB::Exception", b"syntax error", b"", 0);
-    for split in 0..=response.len() {
-        let mut engine = ready_engine();
-        engine
-            .query(Query::new("SELECT 13").with_setting("max_threads", "1"))
-            .unwrap();
-        engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
-        assert_eq!(engine.state(), State::Ready);
-        assert!(matches!(
-            events(&mut engine).as_slice(),
-            [Event::EndOfStream]
-        ));
+    for kind in SETTING_KINDS {
+        for split in 0..=response.len() {
+            let mut engine = ready_engine();
+            engine
+                .query(Query::new("SELECT 13").with_setting_kind("max_threads", "1", kind))
+                .unwrap();
+            engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+            assert_eq!(engine.state(), State::Ready);
+            assert!(matches!(
+                events(&mut engine).as_slice(),
+                [Event::EndOfStream]
+            ));
 
-        engine.query(Query::new("SELEC 79")).unwrap();
-        engine.feed(&response[..split]).unwrap();
-        engine.feed(&response[split..]).unwrap();
-        assert_eq!(engine.state(), State::Ready, "split {split}");
-        assert!(matches!(
-            events(&mut engine).as_slice(),
-            [Event::Exception(error)] if error.code == 62
-        ));
+            engine.query(Query::new("SELEC 79")).unwrap();
+            engine.feed(&response[..split]).unwrap();
+            engine.feed(&response[split..]).unwrap();
+            assert_eq!(engine.state(), State::Ready, "{kind:?} split {split}");
+            assert!(matches!(
+                events(&mut engine).as_slice(),
+                [Event::Exception(error)] if error.code == 62
+            ));
+        }
     }
 }
 
@@ -3049,23 +3110,24 @@ fn large_setting_and_parameter_values_are_accepted() {
 #[test]
 fn setting_names_over_the_cap_are_rejected() {
     let at_cap = "n".repeat(SETTING_NAME_LIMIT);
-    let mut engine = ready_engine();
-    engine
-        .query(Query::new("SELECT 13").with_setting(at_cap.as_str(), "1"))
-        .unwrap();
-
     let over = "n".repeat(SETTING_NAME_LIMIT + 1);
-    let mut engine = ready_engine();
-    assert_eq!(
-        engine.query(Query::new("SELECT 13").with_setting(over.as_str(), "1")),
-        Err(ProtocolError::StringTooLong {
-            field: "setting_name",
-            length: Some(SETTING_NAME_LIMIT + 1),
-            limit: SETTING_NAME_LIMIT,
-        })
-    );
-    assert!(engine.take_output().is_empty());
-    assert_eq!(engine.state(), State::Ready);
+    for kind in SETTING_KINDS {
+        let mut engine = ready_engine();
+        assert_eq!(
+            engine.query(Query::new("SELECT 13").with_setting_kind(over.as_str(), "1", kind)),
+            Err(ProtocolError::StringTooLong {
+                field: "setting_name",
+                length: Some(SETTING_NAME_LIMIT + 1),
+                limit: SETTING_NAME_LIMIT,
+            }),
+            "{kind:?}"
+        );
+        assert!(engine.take_output().is_empty());
+        assert_eq!(engine.state(), State::Ready);
+        engine
+            .query(Query::new("SELECT 13").with_setting_kind(at_cap.as_str(), "1", kind))
+            .unwrap();
+    }
 
     // A first-packet Exception after a setting at the cap is still terminal.
     let mut engine = ready_engine();
@@ -3089,9 +3151,16 @@ fn setting_names_over_the_cap_are_rejected() {
 /// byte more is rejected with its true length.
 #[test]
 fn query_output_limit_is_exact() {
+    let request = |sql_len| {
+        Query::new("x".repeat(sql_len)).with_setting_kind(
+            "custom_13",
+            "a\\b'c",
+            SettingKind::Custom,
+        )
+    };
     let engine = ready_engine();
     let base = query_packet_len(
-        &Query::new(""),
+        &request(0),
         &engine.identity,
         &engine.quota_key,
         EMPTY_NATIVE_BLOCK.len(),
@@ -3099,7 +3168,7 @@ fn query_output_limit_is_exact() {
     .unwrap();
     let mut sql_len = QUERY_OUTPUT_LIMIT - base;
     let length = |sql_len: usize| {
-        let query = Query::new("x".repeat(sql_len));
+        let query = request(sql_len);
         query_packet_len(
             &query,
             &engine.identity,
@@ -3115,18 +3184,19 @@ fn query_output_limit_is_exact() {
     assert_eq!(length(sql_len), QUERY_OUTPUT_LIMIT);
 
     let mut exact = ready_engine();
-    exact.query(Query::new("x".repeat(sql_len))).unwrap();
+    exact.query(request(sql_len)).unwrap();
     assert_eq!(exact.take_output().len(), QUERY_OUTPUT_LIMIT);
 
     let mut over = ready_engine();
     assert_eq!(
-        over.query(Query::new("x".repeat(sql_len + 1))),
+        over.query(request(sql_len + 1)),
         Err(ProtocolError::QueryOutputTooLarge {
             length: QUERY_OUTPUT_LIMIT + 1,
             limit: QUERY_OUTPUT_LIMIT,
         })
     );
     assert!(over.take_output().is_empty());
+    assert_eq!(over.state(), State::Ready);
 }
 
 /// `query_packet_len` matches the written bytes for every field shape,
@@ -3142,7 +3212,8 @@ fn query_packet_len_matches_the_written_packet() {
             .with_hostname(long.as_str())
             .with_initial_query_start_time_microseconds(u64::MAX)
             .with_setting("max_threads", "1")
-            .with_setting(long.as_str(), long.as_str())
+            .with_setting_kind(long.as_str(), long.as_str(), SettingKind::Optional)
+            .with_setting_kind("custom_13", "'\\".repeat(64), SettingKind::Custom)
             .with_parameter("p", "it's a\\b")
             .with_parameter("q", long.as_str()),
     ];
@@ -3251,26 +3322,32 @@ fn query_rejects_repeated_parameter_names_but_not_settings() {
 #[test]
 fn query_rejects_ambiguous_names_and_old_server_revision() {
     let mut ready = ready_engine();
-    assert_eq!(
-        ready.query(Query::new("SELECT 1").with_setting("", "1")),
-        Err(ProtocolError::EmptyName {
-            field: "setting_name"
-        })
-    );
+    for kind in SETTING_KINDS {
+        assert_eq!(
+            ready.query(Query::new("SELECT 1").with_setting_kind("", "1", kind)),
+            Err(ProtocolError::EmptyName {
+                field: "setting_name"
+            }),
+            "{kind:?}"
+        );
+        assert_eq!(
+            ready.query(Query::new("SELECT 1").with_setting_kind(
+                "output_format_native_encode_types_in_binary_format",
+                "1",
+                kind,
+            )),
+            Err(ProtocolError::BinaryNativeTypeEncodingUnsupported),
+            "{kind:?}"
+        );
+        assert!(ready.take_output().is_empty());
+        assert_eq!(ready.state(), State::Ready);
+    }
     assert_eq!(
         ready.query(Query::new("SELECT 1").with_parameter("", "1")),
         Err(ProtocolError::EmptyName {
             field: "parameter_name"
         })
     );
-    assert_eq!(
-        ready.query(
-            Query::new("SELECT 1")
-                .with_setting("output_format_native_encode_types_in_binary_format", "1")
-        ),
-        Err(ProtocolError::BinaryNativeTypeEncodingUnsupported)
-    );
-
     let mut old = engine();
     old.feed(&server_hello(54_459)).unwrap();
     let _ = events(&mut old);
@@ -3278,6 +3355,17 @@ fn query_rejects_ambiguous_names_and_old_server_revision() {
         old.query(Query::new("SELECT 1")),
         Err(ProtocolError::UnsupportedQueryRevision { revision: 54_459 })
     );
+    for kind in [SettingKind::Optional, SettingKind::Custom] {
+        let mut ready = ready_engine();
+        ready
+            .query(Query::new("SELECT 1").with_setting_kind(
+                "output_format_native_encode_types_in_binary_format",
+                "0",
+                kind,
+            ))
+            .unwrap();
+        assert_eq!(ready.state(), State::Querying, "{kind:?}");
+    }
 }
 
 fn progress_packet() -> [u8; 7] {
