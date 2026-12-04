@@ -38,9 +38,17 @@ jobs:
     permissions:
       pull-requests: write
     steps:
+      # A label that is already gone, for example removed by hand, is not an
+      # error. Any other error fails the job, so a label that stays is seen.
       - name: Remove the label
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number }}
-        run: gh api -X DELETE "repos/$REPO/issues/$NUMBER/labels/tests%3Arun-core-sql" || true
+        run: |
+          if ! out=$(gh api -X DELETE "repos/$REPO/issues/$NUMBER/labels/tests%3Arun-core-sql" 2>&1); then
+            echo "$out"
+            if [[ "$out" != *"(HTTP 404)"* ]]; then
+              exit 1
+            fi
+          fi
