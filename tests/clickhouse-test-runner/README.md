@@ -116,8 +116,9 @@ it). The diff is only in the output of the runner.
 
 The unit tests of the harness need no server. The live tests compare the
 output of the program, over both protocols (some tests over one), mostly
-with the server's own `TabSeparated` output. They need the server of step 1
-on `localhost` (ports 8123 and 9000):
+with the server's own `TabSeparated` output. They use `CLICKHOUSE_HOST`,
+`CLICKHOUSE_PORT_HTTP` and `CLICKHOUSE_PORT_TCP` from the environment,
+defaulting to `localhost` on ports 8123 and 9000:
 
 ```bash
 (cd tests/clickhouse-test-runner && cargo test)
@@ -392,7 +393,10 @@ tests read their own queries from `system.query_log`.
 - **Errors.** An unexpected error stops the program. It writes the error to
   stderr (a server error with its code and name; over `tcp` an error of the
   engine with its `source()` chain), and the exit code is the error code
-  modulo 256 (or 1).
+  modulo 256 (or 1). A decoder error fails the test even when the statement
+  expects a server exception. Over HTTP, a tagged exception can follow a
+  partially written final block. The program keeps the decoded blocks and
+  reports the exception in that case.
 - **Error names.** [`src/errorcodes.rs`](src/errorcodes.rs) maps the error
   names of test hints to codes.
   [`scripts/gen-error-codes.sh`](scripts/gen-error-codes.sh), which

@@ -16,11 +16,11 @@ use crate::runner::{Failure, Outcome, server_error_code};
 use ch_core_rs::batch::ColBatch;
 use ch_core_rs::compression::{ChecksumMode, decompress_frame};
 use ch_core_rs::native::decode::{
-    DBMS_TCP_PROTOCOL_VERSION, DecodeOptions, block_end, block_end_binary_types,
+    DBMS_TCP_PROTOCOL_VERSION, DecodeError, DecodeOptions, block_end, block_end_binary_types,
 };
 use ch_core_rs::native::stream_decoder::StreamDecoder;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{self, Read};
 
 /// The revision of the Native blocks that the shim asks for. Revision 0 (no
 /// `client_protocol_version`) loses the time zone of a top-level
@@ -158,56 +158,46 @@ impl HttpBackend {
             let len = body.len();
             Ok((body.clone(), vec![len]))
         };
-        if status != 200 {
-            // The error body is in the envelope too. Take it as it is when it
-            // does not decompress. When the server buffered the result, the
-            // blocks before the exception come first, then its text.
-            let (plain, frames) = decompressed.unwrap_or((body, Vec::new()));
-            let (data_len, message) = exception_tag
-                .as_deref()
-                .and_then(|tag| split_exception(&plain, tag))
-                .unwrap_or_else(|| split_error_body(&plain, self.revision, binary_types));
-            let error = server_failure(&message, exception_code.as_deref(), status);
-            // The exception is the error to report: keep the blocks decoded
-            // before a decode error.
-            let mut blocks = Vec::new();
-            let _ = decode(
-                &plain[..data_len],
-                &frames,
-                self.revision,
-                binary_types,
-                &mut blocks,
-            );
-            return Ok(Outcome {
-                blocks,
-                timezone,
-                error: Some(error),
-                ..Outcome::default()
-            });
-        }
-
-        let (plain, frames) = decompressed.map_err(Failure::Other)?;
-        // An exception in the middle of the result: the rows before it are
-        // valid, as clickhouse-client shows them.
-        let (data, error) = match exception_tag
+        // Early errors can be plain text even when compression was requested.
+        let (plain, frames) = match decompressed {
+            Ok(result) => result,
+            Err(_)
+                if status != 200
+                    && (starts_with_exception(&body)
+                        || exception_tag
+                            .as_deref()
+                            .and_then(|tag| split_exception(&body, tag))
+                            .is_some_and(|(len, _)| len == 0)) =>
+            {
+                (body, Vec::new())
+            }
+            Err(e) => return Err(Failure::Other(e)),
+        };
+        let exception = match exception_tag
             .as_deref()
             .and_then(|tag| split_exception(&plain, tag))
         {
-            Some((data_len, message)) => (
-                &plain[..data_len],
+            Some(exception) => Some(exception),
+            None if status != 200 => Some(split_error_body(&plain, self.revision, binary_types)?),
+            None => None,
+        };
+        let (data, error) = match exception {
+            Some((len, message)) => (
+                &plain[..len],
                 Some(server_failure(&message, exception_code.as_deref(), status)),
             ),
-            None => (&plain[..], None),
+            None => (plain.as_slice(), None),
         };
+
         let mut blocks = Vec::new();
-        if let Err(e) = decode(data, &frames, self.revision, binary_types, &mut blocks) {
-            // With an exception, the server can stop in the middle of a
-            // block: keep the blocks before it, as over tcp. The exception is
-            // the error to report.
-            if error.is_none() {
-                return Err(Failure::Other(e));
-            }
-        }
+        decode(
+            data,
+            &frames,
+            self.revision,
+            binary_types,
+            &mut blocks,
+            error.is_some(),
+        )?;
         Ok(Outcome {
             blocks,
             timezone,
@@ -269,7 +259,11 @@ fn split_exception(body: &[u8], tag: &str) -> Option<(usize, Vec<u8>)> {
 /// Splits an error body without an exception block: the complete Native
 /// blocks first (the server buffered them), then the text of the exception.
 /// Returns the length of the blocks, and the text.
-fn split_error_body(body: &[u8], revision: u64, binary_types: bool) -> (usize, Vec<u8>) {
+fn split_error_body(
+    body: &[u8],
+    revision: u64,
+    binary_types: bool,
+) -> Result<(usize, Vec<u8>), Failure> {
     let mut options = DecodeOptions::default();
     options.protocol_revision = revision;
     let mut pos = 0;
@@ -281,10 +275,20 @@ fn split_error_body(body: &[u8], revision: u64, binary_types: bool) -> (usize, V
         };
         match end {
             Ok(Some(n)) if n > 0 => pos += n,
-            _ => return (0, body.to_vec()),
+            // Untagged text is only identifiable at a block boundary.
+            Ok(_) => {
+                return Err(Failure::Other(format!(
+                    "ch-core-rs: no Native block boundary at byte {pos} of the HTTP error body"
+                )));
+            }
+            Err(e) => {
+                return Err(Failure::Other(format!(
+                    "ch-core-rs: scan the HTTP error body at byte {pos}: {e}"
+                )));
+            }
         }
     }
-    (pos, body[pos..].to_vec())
+    Ok((pos, body[pos..].to_vec()))
 }
 
 /// Tells if the bytes start with the text of a server exception.
@@ -305,7 +309,8 @@ fn decode(
     revision: u64,
     binary_types: bool,
     blocks: &mut Vec<ColBatch>,
-) -> Result<(), String> {
+    allow_truncated: bool,
+) -> Result<(), Failure> {
     let mut options = DecodeOptions::default();
     options.protocol_revision = revision;
     let mut decoder = if binary_types {
@@ -313,6 +318,7 @@ fn decode(
     } else {
         StreamDecoder::new(options)
     };
+    let failure = |e| Failure::Other(format!("ch-core-rs: decode the Native result: {e}"));
     let mut rest = data;
     for &len in frames {
         if rest.is_empty() {
@@ -320,24 +326,16 @@ fn decode(
         }
         let (chunk, tail) = rest.split_at(len.min(rest.len()));
         rest = tail;
-        blocks.extend(
-            decoder
-                .feed(chunk)
-                .map_err(|e| format!("ch-core-rs: decode the Native result: {e}"))?,
-        );
+        blocks.extend(decoder.feed(chunk).map_err(failure)?);
     }
     if !rest.is_empty() {
-        blocks.extend(
-            decoder
-                .feed(rest)
-                .map_err(|e| format!("ch-core-rs: decode the Native result: {e}"))?,
-        );
+        blocks.extend(decoder.feed(rest).map_err(failure)?);
     }
-    blocks.extend(
-        decoder
-            .finish()
-            .map_err(|e| format!("ch-core-rs: decode the Native result: {e}"))?,
-    );
+    match decoder.finish() {
+        Ok(final_blocks) => blocks.extend(final_blocks),
+        Err(DecodeError::Io(e)) if allow_truncated && e.kind() == io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(failure(e)),
+    }
     Ok(())
 }
 
@@ -345,6 +343,69 @@ fn decode(
 mod tests {
     use super::*;
     use ch_core_rs::column::Column;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    const BLOCK: &[u8] = b"\x01\x01\x01x\x05UInt8\x07";
+    const MESSAGE: &[u8] =
+        b"Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero";
+    const TAG: &str = "osgeturekgudzeky";
+
+    fn tagged_body(data: &[u8]) -> Vec<u8> {
+        let open = format!("\r\n__exception__\r\n{TAG}\r\n");
+        let close = format!("\n{} {TAG}\r\n__exception__\r\n", MESSAGE.len());
+        [data, open.as_bytes(), MESSAGE, close.as_bytes()].concat()
+    }
+
+    fn query_with_response(
+        status: u16,
+        tag: Option<&str>,
+        body: &[u8],
+    ) -> Result<Outcome, Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut backend = HttpBackend::new(
+            url,
+            "default".into(),
+            String::new(),
+            "default".into(),
+            "test".into(),
+            |_| Some("0".into()),
+        )
+        .unwrap();
+        let sql = "SELECT 7";
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut received = [0; "SELECT 7".len()];
+                request.read_exact(&mut received).unwrap();
+                assert_eq!(received, sql.as_bytes());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nX-ClickHouse-Exception-Code: 395\r\n",
+                    body.len()
+                )
+                .unwrap();
+                if let Some(tag) = tag {
+                    write!(stream, "X-ClickHouse-Exception-Tag: {tag}\r\n").unwrap();
+                }
+                stream.write_all(b"\r\n").unwrap();
+                stream.write_all(body).unwrap();
+            });
+            let result = backend.query(sql, &BTreeMap::new(), &BTreeMap::new(), false);
+            server.join().unwrap();
+            result
+        })
+    }
 
     #[test]
     fn exception_block() {
@@ -397,29 +458,68 @@ mod tests {
     #[test]
     fn error_body_after_blocks() {
         // A Native block at revision 0: 1 column, 1 row, `x UInt8` = 7.
-        let block = b"\x01\x01\x01x\x05UInt8\x07";
-        let message = b"Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero";
-        let body = [block.as_slice(), block, message].concat();
+        let body = [BLOCK, BLOCK, MESSAGE].concat();
         assert_eq!(
-            split_error_body(&body, 0, false),
-            (2 * block.len(), message.to_vec())
+            split_error_body(&body, 0, false).unwrap(),
+            (2 * BLOCK.len(), MESSAGE.to_vec())
         );
-        let mut blocks = Vec::new();
-        decode(&body[..2 * block.len()], &[], 0, false, &mut blocks).unwrap();
-        assert_eq!(blocks.len(), 2);
-        // Only the text.
-        assert_eq!(split_error_body(message, 0, false), (0, message.to_vec()));
-        // Not blocks and not an exception: all of it is the text.
-        assert_eq!(
-            split_error_body(b"\xff\xff", 0, false),
-            (0, b"\xff\xff".to_vec())
-        );
+        let outcome = query_with_response(500, None, &body).unwrap();
+        assert_eq!(outcome.blocks.len(), 2);
+        let outcome = query_with_response(500, None, MESSAGE).unwrap();
+        assert!(outcome.blocks.is_empty());
+        assert!(matches!(
+            outcome.error,
+            Some(Failure::Server { code: 395, .. })
+        ));
+    }
+
+    #[test]
+    fn error_body_scan_failure_fails_the_statement() {
+        for invalid in [b"\x01\x01\x01x\x07NoSuchT".as_slice(), b"\xff\xff"] {
+            let body = [BLOCK, invalid, MESSAGE].concat();
+            assert!(matches!(
+                query_with_response(500, None, &body),
+                Err(Failure::Other(message)) if message.contains("scan the HTTP error body")
+            ));
+        }
+    }
+
+    #[test]
+    fn non_200_with_mismatched_block_fails_the_statement() {
+        // Both blocks pass the boundary scan, but the second has a new schema.
+        let body = [BLOCK, b"\x01\x01\x01y\x05UInt8\x07", MESSAGE].concat();
+        assert!(matches!(
+            query_with_response(500, None, &body),
+            Err(Failure::Other(message)) if message.contains("decode the Native result")
+        ));
+    }
+
+    #[test]
+    fn mid_stream_exception_with_corrupt_block_fails_the_statement() {
+        let body = tagged_body(&[BLOCK, b"\x01\x01\x01x\x07NoSuchT"].concat());
+        assert!(matches!(
+            query_with_response(200, Some(TAG), &body),
+            Err(Failure::Other(message)) if message.contains("NoSuchT")
+        ));
+    }
+
+    #[test]
+    fn tagged_exception_allows_a_truncated_final_block() {
+        let body = tagged_body(&[BLOCK, &BLOCK[..BLOCK.len() - 1]].concat());
+        for status in [200, 500] {
+            let outcome = query_with_response(status, Some(TAG), &body).unwrap();
+            assert_eq!(outcome.blocks.len(), 1);
+            assert!(matches!(
+                outcome.error,
+                Some(Failure::Server { code: 395, .. })
+            ));
+        }
     }
 
     #[test]
     fn empty_body_is_no_blocks() {
         let mut blocks = Vec::new();
-        decode(&[], &[], PROTOCOL_REVISION, false, &mut blocks).unwrap();
+        decode(&[], &[], PROTOCOL_REVISION, false, &mut blocks, false).unwrap();
         assert!(blocks.is_empty());
         assert_eq!(decompress_all(&[]).unwrap(), (Vec::new(), Vec::new()));
     }
@@ -435,8 +535,8 @@ mod tests {
         let len = block(7).len();
         for frames in [Vec::new(), vec![len, len, len - 1]] {
             let mut blocks = Vec::new();
-            let error = decode(cut, &frames, 0, false, &mut blocks).unwrap_err();
-            assert!(error.contains("truncated"), "{error}");
+            let error = decode(cut, &frames, 0, false, &mut blocks, false).unwrap_err();
+            assert!(matches!(error, Failure::Other(message) if message.contains("truncated")));
             let values: Vec<u8> = blocks
                 .iter()
                 .flat_map(|b| match &b.columns[0] {

@@ -36,7 +36,11 @@ A failed test is information. Do not hide it.
    must use the crates as a binding does (`INTEGRATING.md`): the public API
    only (`StreamDecoder`, `ByteReader`, `decode_next_block`, `block_end`,
    `block_end_binary_types`, `compression`, `binary_value`,
-   `ch_tcp_proto::Connection`) and the `Column` buffers.
+   `ch_tcp_proto::Connection`) and the `Column` buffers. A server exception
+   cannot satisfy a test hint when a result block fails to decode. Over
+   HTTP a tagged exception can follow a partial final block. Report the
+   exception and keep the earlier blocks when the decoder reports truncation
+   at the end of that stream.
 4. **Remove a test from the allowlist only when it cannot pass for an
    environment cause.** Write the reason in the commit message.
 5. **A test that fails because of a bug or a shim gap stays visible.** Do

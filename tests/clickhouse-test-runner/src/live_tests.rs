@@ -1,23 +1,44 @@
-//! Tests that need a ClickHouse server on `localhost` (HTTP 8123, native
-//! 9000), such as the server of "Run the tests locally" in README.md. Set
-//! `CLICKHOUSE_TEST_RUNNER_LIVE=1` to run them; without it they pass without
-//! doing anything. Each test runs over both protocols of the shim, unless it
-//! says otherwise.
+//! Tests that need a ClickHouse server, as in "Run the tests locally" in
+//! README.md. Set `CLICKHOUSE_TEST_RUNNER_LIVE=1` to run them. Each test
+//! runs over both protocols of the shim, unless it says otherwise.
 
 use crate::run_with_log;
 use std::io::Read;
 
 const LIVE_ENV: &str = "CLICKHOUSE_TEST_RUNNER_LIVE";
-const URL: &str = "http://localhost:8123/";
 const PROTOCOLS: [&str; 2] = ["http", "tcp"];
+
+fn server_host() -> String {
+    std::env::var("CLICKHOUSE_HOST").unwrap_or_else(|_| "localhost".into())
+}
+
+fn server_port(protocol: &str) -> String {
+    let (name, default) = if protocol == "http" {
+        ("CLICKHOUSE_PORT_HTTP", "8123")
+    } else {
+        ("CLICKHOUSE_PORT_TCP", "9000")
+    };
+    std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+fn server_url() -> String {
+    format!("http://{}:{}/", server_host(), server_port("http"))
+}
+
+fn connection_args(protocol: &str) -> Vec<String> {
+    vec![
+        "--host".into(),
+        server_host(),
+        "--port".into(),
+        server_port(protocol),
+    ]
+}
 
 fn live() -> bool {
     if std::env::var(LIVE_ENV).as_deref() == Ok("1") {
         return true;
     }
-    eprintln!(
-        "skipped: set {LIVE_ENV}=1 to run the tests against a ClickHouse server on localhost"
-    );
+    eprintln!("skipped: set {LIVE_ENV}=1 to run the tests against a ClickHouse server");
     false
 }
 
@@ -30,7 +51,7 @@ fn server_tsv(query: &str) -> Vec<u8> {
 fn server_output(query: &str, format: &str) -> Vec<u8> {
     let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
     let mut resp = agent
-        .post(URL)
+        .post(server_url())
         .query("default_format", format)
         .query("enable_json_type", "1")
         .query("allow_experimental_qbit_type", "1")
@@ -56,7 +77,7 @@ fn shim_bytes(protocol: &str, query: &str) -> (Vec<u8>, String, i32) {
 /// Runs the shim with more arguments before `--query`, and returns stdout,
 /// stderr, the exit code and the invocation log.
 fn shim_with(protocol: &str, args: &[&str], query: &str) -> (Vec<u8>, String, i32, String) {
-    let mut argv = vec!["--host".to_owned(), "localhost".to_owned()];
+    let mut argv = connection_args(protocol);
     argv.extend(args.iter().map(|a| a.to_string()));
     argv.extend(["--query".to_owned(), query.to_owned()]);
     let path = temp_log_path();
@@ -536,7 +557,10 @@ fn log_hides_the_password() {
             let (_, _, _, log) = shim_with(protocol, &args, "SELECT 1");
             assert!(!log.contains(&secret), "{protocol}: {log}");
             assert!(
-                log.contains(&format!("argv=--host localhost {shown} --query SELECT 1\n")),
+                log.contains(&format!(
+                    "argv={} {shown} --query SELECT 1\n",
+                    connection_args(protocol).join(" ")
+                )),
                 "{protocol}: {log}"
             );
             // The run got past the arguments, so the log also has the
@@ -544,11 +568,11 @@ fn log_hides_the_password() {
             // the password with the request), over tcp the error of the
             // handshake when the server refuses the password.
             let record = if protocol == "http" {
-                "\nquery=SELECT 1\n"
+                "\nquery=SELECT 1\n".to_owned()
             } else {
-                "\naddress=localhost:9000\n"
+                format!("\naddress={}:{}\n", server_host(), server_port(protocol))
             };
-            assert!(log.contains(record), "{protocol}: {log}");
+            assert!(log.contains(&record), "{protocol}: {log}");
         }
     }
 }
@@ -687,7 +711,7 @@ fn input_not_utf8() {
         b"SELECT hex($$\xff\xfe\x80\xbb$$) AS h, length('\xe9t\xe9') AS n, 'a\xffb' AS s";
     let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
     let mut resp = agent
-        .post(URL)
+        .post(server_url())
         .query("default_format", "TabSeparated")
         .send(query)
         .unwrap();
@@ -701,7 +725,7 @@ fn input_not_utf8() {
     for protocol in PROTOCOLS {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run_with_log(
-            &["--host".to_owned(), "localhost".to_owned()],
+            &connection_args(protocol),
             None,
             Some(protocol),
             &mut script.as_slice(),

@@ -74,6 +74,15 @@ enum Exchange {
     Broken(String),
 }
 
+impl Exchange {
+    fn finish(outcome: Outcome, decode_error: Option<String>) -> Self {
+        match decode_error {
+            Some(e) => Self::Shim(e),
+            None => Self::Done(outcome),
+        }
+    }
+}
+
 impl TcpBackend {
     /// Opens the connection. `compress` asks the server to compress the
     /// blocks, as `clickhouse-client` does by default.
@@ -341,16 +350,13 @@ impl Session {
             }
             if let Some(exception) = exception {
                 outcome.error = Some(exception);
-                return Exchange::Done(outcome);
+                return Exchange::finish(outcome, decode_error);
             }
             if done {
                 if client_fed {
                     return client_fed_error(None);
                 }
-                if let Some(e) = decode_error {
-                    return Exchange::Shim(e);
-                }
-                return Exchange::Done(outcome);
+                return Exchange::finish(outcome, decode_error);
             }
             if read == 0 {
                 return Exchange::Broken("tcp: the server closed the connection".into());
@@ -545,5 +551,18 @@ mod tests {
         );
         assert!(decode_payload(&block[..block.len() - 1], 0).is_err());
         assert!(decode_payload(b"", 0).is_err());
+    }
+
+    #[test]
+    fn decode_error_takes_precedence_over_server_exception() {
+        let outcome = Outcome {
+            error: Some(exception_failure(395, "DB::Exception", "throwIf")),
+            ..Outcome::default()
+        };
+        let error = decode_payload(b"\x01\x01\x01x\x07NoSuchT\x00", 0).unwrap_err();
+        assert!(matches!(
+            Exchange::finish(outcome, Some(error)),
+            Exchange::Shim(message) if message.contains("NoSuchT")
+        ));
     }
 }
