@@ -159,6 +159,19 @@ Hold the code to the standard of a well-run public Rust crate.
 - `gh` is available for GitHub inspection when needed.
 - This crate targets stable Rust, edition 2021. Do not require nightly features.
 
+## Issue Triage
+
+To classify an issue (its impacts, its area, and its native classes), follow
+[`.claude/skills/issue-classification/SKILL.md`](.claude/skills/issue-classification/SKILL.md).
+To set, check, or explain the Priority of an issue, follow
+[`.claude/skills/issue-priority/SKILL.md`](.claude/skills/issue-priority/SKILL.md).
+It is the single source of truth for the priority rules.
+
+A vulnerability that is not public yet goes into a private security report
+(**Security** -> **Report a vulnerability**), never into an issue or a pull
+request. The classification skill defines such a vulnerability, and the
+priority skill says how to handle the public issue.
+
 ## Server Behavior Is Authoritative
 
 This crate is a wire-format decoder. When in doubt about how the ClickHouse
