@@ -77,6 +77,11 @@ CAPTURE_SETTINGS = [
     ("send_logs_level", "debug"),
     ("log_queries", "1"),
 ]
+WIRE_SETTINGS_SQL = (
+    "SELECT getSettingOrDefault('unknown_setting_13', 'absent') AS optional, "
+    "getSetting('SQL_x') AS custom"
+)
+CUSTOM_SETTING_VALUE = "it's a\\b"
 
 
 def client_hello():
@@ -88,7 +93,7 @@ def client_hello():
 
 
 def dump_field_string(value):
-    """Encode a String Field in the query-parameter text format."""
+    """Encode a String Field dump."""
     escapes = {
         ord("'"): b"\\'", ord("\\"): b"\\\\", 0: b"\\0", 10: b"\\n",
         13: b"\\r", 9: b"\\t", 8: b"\\b", 12: b"\\f",
@@ -113,6 +118,7 @@ def query_packet(
     parameters=(),
     settings=CAPTURE_SETTINGS,
     compression=False,
+    extra_settings=(),
 ):
     client_info = (
         b"\x01" + string("default") + string(query_id) + string(INITIAL_ADDRESS)
@@ -126,6 +132,10 @@ def query_packet(
     encoded_settings = (
         b"".join(
             string(name) + varuint(1) + string(value) for name, value in settings
+        )
+        + b"".join(
+            string(name) + varuint(flags) + string(value)
+            for name, flags, value in extra_settings
         )
         + string("")
     )
@@ -431,6 +441,52 @@ def assert_exception_lifecycle(host, port):
     }
 
 
+def capture_wire_settings(host, port, output, version, reference):
+    extra_settings = [
+        ("unknown_setting_13", 0, "13"),
+        ("SQL_x", 2, dump_field_string(CUSTOM_SETTING_VALUE)),
+    ]
+    request = query_packet(
+        WIRE_SETTINGS_SQL,
+        "ch-core-fixture-wire_settings",
+        extra_settings=extra_settings,
+    )
+    with socket.create_connection((host, port), timeout=30) as sock:
+        sock.sendall(client_hello())
+        with sock.makefile("rb") as source:
+            reader = Reader(source)
+            read_hello(reader)
+            sock.sendall(string("") + request)
+            packets, native, boundaries = response(reader)
+    if boundaries[-1]["code"] != 5:
+        raise ValueError(f"wire settings query failed: {boundaries[-1]}")
+    result = [p for p in boundaries if p["code"] == 1 and p["rows"]]
+    expected = [string("absent").hex(), string(CUSTOM_SETTING_VALUE).hex()]
+    if len(result) != 1 or result[0]["rows"] != 1 or result[0]["_column_bodies"] != expected:
+        raise ValueError(f"wire settings result mismatch: {result}")
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "tcp_query_wire_settings_client_rev54460.packet").write_bytes(request)
+    (output / "tcp_query_wire_settings_server_rev54460.packets").write_bytes(packets)
+    (output / "tcp_query_wire_settings_rev54460.native").write_bytes(native)
+    kinds = {0: "Optional", 1: "Important", 2: "Custom"}
+    settings = [(name, 1) for name, _ in CAPTURE_SETTINGS]
+    settings.extend((name, flags) for name, flags, _ in extra_settings)
+    manifest = {
+        "captured_on": date.today().isoformat(),
+        "server_version": version,
+        "source_tag": reference,
+        "custom_settings_prefixes": "SQL_",
+        "sql": WIRE_SETTINGS_SQL,
+        "settings": [
+            {"name": name, "flags": flags, "kind": kinds[flags]}
+            for name, flags in settings
+        ],
+    }
+    (output / "tcp_query_wire_settings_rev54460.json").write_text(
+        json.dumps(manifest, indent=2) + "\n"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
@@ -438,6 +494,8 @@ def main():
     parser.add_argument("--tcp-port", type=int, default=9000)
     parser.add_argument("--output", type=Path,
                         default=Path(__file__).resolve().parents[1] / "tests/fixtures")
+    parser.add_argument("--wire-settings-only", action="store_true",
+                        help="capture only the Optional and Custom exchange (requires SQL_ prefix)")
     args = parser.parse_args()
     os.environ["no_proxy"] = args.host
     os.environ["NO_PROXY"] = args.host
@@ -446,6 +504,9 @@ def main():
     reference = (Path(__file__).resolve().parents[1] / ".server-ref").read_text().strip()
     if version != VERSION or reference != f"v{VERSION}-lts":
         raise ValueError(f"capture server/source pin mismatch: {version}/{reference}")
+    if args.wire_settings_only:
+        capture_wire_settings(args.host, args.tcp_port, args.output, version, reference)
+        return
     captures = {}
     manifest = {
         "captured_on": date.today().isoformat(), "server_version": version,

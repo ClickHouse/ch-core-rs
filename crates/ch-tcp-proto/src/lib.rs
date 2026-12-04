@@ -70,10 +70,8 @@ pub const DEFAULT_MAX_BLOCK_BYTES: usize = 1024 * 1024 * 1024;
 /// end-of-data marker or a small schema block.
 pub const MIN_MAX_BLOCK_BYTES: usize = 1024;
 const QUERY_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
-/// Longest setting name `Query::with_setting` accepts. Engine policy, not a
-/// server limit: the server reads names up to 1 GiB. This independently bounds
-/// user-controlled identifiers without imposing the same per-field cap on
-/// setting values. Real setting names are far below this.
+/// Engine cap for wire setting names. The server reads names up to 1 GiB.
+/// This bounds user-controlled identifiers independently of their values.
 const SETTING_NAME_LIMIT: usize = 64 * 1024;
 
 const CLIENT_PACKET_HELLO: u64 = 0;
@@ -204,10 +202,37 @@ impl fmt::Debug for ClientHello {
     }
 }
 
-/// An initial query for SELECT or client-fed INSERT.
+/// How ClickHouse reads a query setting sent in the Query packet.
 ///
-/// Settings use the server's string representation. Parameter values are
-/// quoted as ClickHouse string literals on the wire.
+/// At v26.8.1.2041-lts, `BaseSettings::read` in `src/Core/BaseSettings.h`
+/// reads the flag and value for each setting.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum SettingKind {
+    /// Sends the `IMPORTANT` flag. ClickHouse rejects unknown setting names.
+    #[default]
+    Important,
+    /// Sends no flags. ClickHouse skips unknown names. An invalid value for
+    /// a known setting or a constraint violation still fails the query and
+    /// retires the connection. See [`Event::Exception`].
+    Optional,
+    /// Sends the `CUSTOM` flag and encodes the raw string as a String Field
+    /// dump. Names that are not builtin settings must use a server-configured
+    /// prefix.
+    Custom,
+}
+
+impl SettingKind {
+    fn wire_flag(self) -> u64 {
+        match self {
+            Self::Important => 1,
+            Self::Optional => 0,
+            Self::Custom => 2,
+        }
+    }
+}
+
+/// An initial query for SELECT or client-fed INSERT.
 #[derive(Clone)]
 pub struct Query {
     sql: String,
@@ -216,7 +241,7 @@ pub struct Query {
     initial_query_start_time_microseconds: u64,
     os_user: String,
     hostname: String,
-    settings: Vec<(String, String)>,
+    settings: Vec<(String, String, SettingKind)>,
     parameters: Vec<(String, String)>,
 }
 
@@ -270,15 +295,29 @@ impl Query {
         self
     }
 
-    /// Adds a query setting using its ClickHouse string representation.
+    /// Adds a [`SettingKind::Important`] query setting using its ClickHouse
+    /// string representation.
     ///
-    /// Every explicit setting is sent with the `IMPORTANT` flag. An invalid
-    /// setting name or value can therefore produce a first-packet Exception
-    /// before the server creates a query context, after which it closes the
-    /// connection. A binding that forwards a user's settings map should
-    /// validate names and values where practical.
-    pub fn with_setting(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.settings.push((name.into(), value.into()));
+    /// A setting error can close the connection before the server creates a
+    /// query context. See [`Event::Exception`] for the engine's reuse rules.
+    pub fn with_setting(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with_setting_kind(name, value, SettingKind::Important)
+    }
+
+    /// Adds a query setting with the given wire flag.
+    ///
+    /// For [`SettingKind::Important`] and [`SettingKind::Optional`], pass the
+    /// setting's ClickHouse string representation. For [`SettingKind::Custom`],
+    /// pass the raw string you would provide over HTTP. The engine quotes and
+    /// escapes it as a String Field dump. Every kind follows the same
+    /// first-packet exception rule described in [`Event::Exception`].
+    pub fn with_setting_kind(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+        kind: SettingKind,
+    ) -> Self {
+        self.settings.push((name.into(), value.into(), kind));
         self
     }
 
@@ -494,12 +533,15 @@ pub enum Event {
     /// - The handshake catch sends at most one Exception and then the
     ///   connection closes (`TCPHandler::run`).
     /// - `ClientInfo` and wire settings are read before the query context is
-    ///   created. If a query that sent settings receives an Exception as its
-    ///   first server packet, the engine fails closed because invalid known
-    ///   values and unknown names both close the server connection at that
-    ///   point. An Exception after any earlier query packet is reusable unless
-    ///   its code is independently terminal. Without wire settings, ordinary
-    ///   first-packet SQL errors such as code 62 remain reusable.
+    ///   created. Errors there close the connection. After a prefix or
+    ///   constraint error, the empty Data marker also closes the connection.
+    ///   `TCPHandler::receivePacketsExpectQuery` treats it as unexpected via
+    ///   `processUnexpectedData`, and `runImpl` closes the socket. The engine
+    ///   fails closed on a first-packet Exception for queries with settings
+    ///   of any [`SettingKind`]. An Exception after any earlier query packet
+    ///   is reusable unless its code is independently terminal. Without wire
+    ///   settings, ordinary first-packet SQL errors such as code 62 remain
+    ///   reusable.
     /// - This fail-closed rule deliberately classifies a first-packet syntax
     ///   error as terminal when the query also sent wire settings, even though
     ///   the server can keep that socket open. The engine cannot distinguish
@@ -657,9 +699,8 @@ pub enum ProtocolError {
     /// The setting switches Native type names to binary framing, which this
     /// engine cannot delimit.
     ///
-    /// The check is best-effort: it sees only settings passed through
-    /// [`Query::with_setting`]. A SQL `SETTINGS` clause, a user profile, or
-    /// an earlier `SET` can still enable
+    /// This check covers wire settings of every [`SettingKind`]. A SQL
+    /// `SETTINGS` clause, a user profile, or an earlier `SET` can still enable
     /// `output_format_native_encode_types_in_binary_format`, and the engine
     /// then fails with [`ProtocolError::Decode`] on the first block. Keep the
     /// setting disabled server-side.
@@ -1065,7 +1106,7 @@ pub struct Connection {
     quota_key: String,
     identity: ClientIdentity,
     effective_revision: Option<u64>,
-    /// Whether the active query sent any settings with IMPORTANT.
+    /// Whether the active query sent any wire settings.
     active_query_sent_settings: bool,
     /// Whether any server packet code has been read for the active query.
     active_query_has_server_packet: bool,
@@ -1392,7 +1433,7 @@ impl Connection {
         ] {
             validate_client_string(field, value, false)?;
         }
-        for (name, value) in &query.settings {
+        for (name, value, _) in &query.settings {
             if name.is_empty() {
                 return Err(ProtocolError::EmptyName {
                     field: "setting_name",
@@ -1467,10 +1508,18 @@ impl Connection {
         put_varuint(packet, 0); // collaborate_with_initiator
         put_varuint(packet, 0); // obsolete_count_participating_replicas
         put_varuint(packet, 0); // number_of_current_replica
-        for (name, value) in &query.settings {
+        for (name, value, kind) in &query.settings {
             put_string(packet, name);
-            put_varuint(packet, 1); // SettingFlag::IMPORTANT
-            put_string(packet, value);
+            put_varuint(packet, kind.wire_flag());
+            match kind {
+                SettingKind::Important | SettingKind::Optional => put_string(packet, value),
+                SettingKind::Custom => {
+                    if let Err(error) = put_quoted_string(packet, value) {
+                        packet.truncate(start);
+                        return Err(error);
+                    }
+                }
+            }
         }
         put_string(packet, "");
         put_string(packet, ""); // empty interserver secret hash
@@ -2925,13 +2974,13 @@ fn quoted_literal_len(value: &[u8]) -> Option<usize> {
     escaped_content_len(value)?.checked_add(2)
 }
 
-/// Writes a query parameter value as one length-prefixed String Field dump.
+/// Writes one length-prefixed String Field dump.
 ///
-/// This is exactly one quoting layer, the inverse of the server's
-/// `readQuoted` in `readQueryParameters` (`src/Core/Settings.cpp`, at
-/// v26.8.1.2041-lts). The unquoted result is the parameter's text, which the
-/// server then parses as escaped text for the declared type. See
-/// [`Query::with_parameter`].
+/// At v26.8.1.2041-lts, `SettingFieldCustom::parseFromString`
+/// (`src/Core/SettingsFields.cpp`) reads custom settings with
+/// `Field::restoreFromDump` (`src/Core/Field.cpp`). For query parameters,
+/// `readQueryParameters` (`src/Core/Settings.cpp`) removes the same quoting
+/// layer before the server parses the parameter text for its declared type.
 fn put_quoted_string(output: &mut Vec<u8>, value: &str) -> Result<(), ProtocolError> {
     let length =
         quoted_literal_len(value.as_bytes()).ok_or(ProtocolError::QueryOutputTooLarge {
@@ -3010,11 +3059,16 @@ fn query_packet_len(
     ] {
         length = length.checked_add(string_len(value))?;
     }
-    for (name, value) in &query.settings {
+    for (name, value, kind) in &query.settings {
+        let value_len = match kind {
+            SettingKind::Important | SettingKind::Optional => value.len(),
+            SettingKind::Custom => quoted_literal_len(value.as_bytes())?,
+        };
         length = length
             .checked_add(string_len(name))?
-            .checked_add(varuint_len(1))? // SettingFlag::IMPORTANT
-            .checked_add(string_len(value))?;
+            .checked_add(varuint_len(kind.wire_flag()))?
+            .checked_add(varuint_len(value_len as u64))?
+            .checked_add(value_len)?;
     }
     for (name, value) in &query.parameters {
         // The same single quoting layer `put_quoted_string` writes.

@@ -7,6 +7,10 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- `ch-tcp-proto`: `Query::with_setting_kind` can send optional settings and
+  custom settings with a server-configured prefix. `Query::with_setting`
+  continues to send important settings.
+
 ## v0.3.0
 
 - `decode_binary_value` and `encode_binary_value` handle an `Array` or `Map`
