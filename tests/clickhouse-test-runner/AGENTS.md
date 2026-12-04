@@ -28,7 +28,10 @@ A failed test is information. Do not hide it.
    Report it with a small reproduction, and fix it in a pull request of its
    own, with the tests that the root `AGENTS.md` requires (a `BlockBuilder`
    test, and a captured fixture in `tests/fixtures/` for a wire layout). Then
-   enable the tests of its group.
+   enable the tests of its group. A pull request that changes only the
+   crates does not start the workflow of the harness: to check that the fix
+   breaks no test of the allowlist, add the `tests:run-core-sql` label (see
+   the README, CI).
 3. **The default for a shim bug is a fix in the shim.** Make the shim copy
    `clickhouse-client` more exactly. Do not change the shim to hide a bug of
    the decoder or of the engine, for example with another decode path, bytes
