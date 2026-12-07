@@ -2030,6 +2030,167 @@ fn insert_data_validates_one_nonempty_block_atomically() {
 }
 
 #[test]
+fn early_insert_data_matches_upload_after_schema() {
+    let block = framed_int64_block(&[13, 79]);
+    for compressed in [false, true] {
+        let mut early = ready_engine().with_compression(compressed);
+        early
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        assert!(!early.take_output().is_empty());
+        early.insert_data(&block).unwrap();
+        assert_eq!(early.state(), State::AwaitingInsertSchema);
+        let mut regular = if compressed {
+            compressed_inserting_engine()
+        } else {
+            inserting_engine()
+        };
+        regular.insert_data(&block).unwrap();
+        assert_eq!(early.take_output(), regular.take_output());
+    }
+}
+
+#[test]
+fn early_insert_data_allows_schema_and_normal_completion() {
+    let block = framed_int64_block(&[13]);
+    let schema = framed_int64_block(&[]);
+    for compressed in [false, true] {
+        let mut engine = ready_engine().with_compression(compressed);
+        engine
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        let mut response = vec![SERVER_PACKET_LOG as u8, 0];
+        response.extend_from_slice(&block);
+        engine.feed(&response[..2]).unwrap();
+        engine.insert_data(&block).unwrap();
+        assert_eq!(
+            engine.finish_insert(),
+            Err(ProtocolError::InvalidState {
+                operation: "finish INSERT",
+                state: State::AwaitingInsertSchema,
+            })
+        );
+        assert!(!engine.take_output().is_empty());
+        response.extend(if compressed {
+            compressed_packet(SERVER_PACKET_DATA, &[&schema])
+        } else {
+            data_packet(&schema)
+        });
+        for byte in &response[2..] {
+            engine.feed(std::slice::from_ref(byte)).unwrap();
+        }
+        assert_eq!(engine.state(), State::Inserting);
+        assert_eq!(
+            engine.finish_insert(),
+            Err(ProtocolError::InvalidState {
+                operation:
+                    "finish INSERT while a non-telemetry server packet is queued or partly received",
+                state: State::Inserting,
+            })
+        );
+        assert_eq!(
+            events(&mut engine),
+            [
+                Event::Log(block.clone()),
+                Event::InsertSchema(schema.clone())
+            ]
+        );
+        engine.insert_data(&block).unwrap();
+        engine.finish_insert().unwrap();
+        assert!(!engine.take_output().is_empty());
+        engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+        assert_eq!(events(&mut engine), [Event::EndOfStream]);
+        assert_eq!(engine.state(), State::Ready);
+
+        engine
+            .insert(Query::new("INSERT INTO missing VALUES"))
+            .unwrap();
+        assert!(!engine.take_output().is_empty());
+        assert_eq!(
+            engine.insert_data(&framed_empty_block()),
+            Err(ProtocolError::InvalidInsertBlock(
+                InsertBlockError::NoColumns
+            ))
+        );
+        assert!(engine.take_output().is_empty());
+        engine
+            .feed(&exception(241, b"DB::Exception", b"insert failed", b"", 0))
+            .unwrap();
+        assert!(matches!(
+            events(&mut engine).as_slice(),
+            [Event::Exception(error)] if error.code == 241
+        ));
+        assert_eq!(engine.state(), State::Ready);
+    }
+}
+
+#[test]
+fn early_insert_data_retires_connection_on_pre_schema_exception() {
+    let failure = exception(241, b"DB::Exception", b"insert failed", b"", 0);
+    for compressed in [false, true] {
+        for split in 0..=failure.len() {
+            let mut engine = ready_engine().with_compression(compressed);
+            engine
+                .insert(Query::new("INSERT INTO missing VALUES"))
+                .unwrap();
+            assert!(!engine.take_output().is_empty());
+            engine.insert_data(&framed_int64_block(&[13])).unwrap();
+            assert!(!engine.take_output().is_empty());
+            engine.feed(&failure[..split]).unwrap();
+            engine.feed(&failure[split..]).unwrap();
+            assert!(matches!(
+                events(&mut engine).as_slice(),
+                [Event::Exception(error)] if error.code == 241
+            ));
+            assert_eq!(engine.state(), EXCEPTION_FAILED);
+            assert!(engine.take_output().is_empty());
+        }
+    }
+}
+
+#[test]
+fn early_insert_data_retires_connection_on_pre_schema_end_of_stream() {
+    for transfer in [false, true] {
+        let mut engine = awaiting_insert_schema_engine(MIN_MAX_BLOCK_BYTES);
+        engine.insert_data(&framed_int64_block(&[13])).unwrap();
+        if transfer {
+            assert!(!engine.take_output().is_empty());
+        }
+        engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+        assert_eq!(events(&mut engine), [Event::EndOfStream]);
+        assert_eq!(
+            engine.state(),
+            State::Failed(FailureKind::InsertEndedBeforeSchema)
+        );
+        assert!(engine.take_output().is_empty());
+        assert!(matches!(
+            engine.query(Query::new("SELECT 79")),
+            Err(ProtocolError::InvalidState { .. })
+        ));
+        assert_eq!(engine.finish(), Ok(()));
+    }
+}
+
+#[test]
+fn early_insert_end_of_stream_counts_trailing_input_across_feeds() {
+    let response = [SERVER_PACKET_END_OF_STREAM as u8, 0x80, 0x01, 0x02];
+    for split in 0..=response.len() {
+        let mut engine = awaiting_insert_schema_engine(MIN_MAX_BLOCK_BYTES);
+        engine.insert_data(&framed_int64_block(&[13])).unwrap();
+        let _ = engine.take_output();
+        engine.feed(&response[..split]).unwrap();
+        engine.feed(&response[split..]).unwrap();
+        assert_eq!(events(&mut engine), [Event::EndOfStream]);
+        assert_eq!(
+            engine.finish(),
+            Err(ProtocolError::TrailingInput {
+                length: response.len() - 1
+            })
+        );
+    }
+}
+
+#[test]
 fn outbound_insert_cap_rejection_is_atomic_and_recoverable() {
     let mut engine = inserting_engine().with_max_block_bytes(MIN_MAX_BLOCK_BYTES);
     let before = engine.output.clone();

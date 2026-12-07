@@ -524,15 +524,17 @@ pub enum Event {
     /// A complete Native block containing query extremes.
     Extremes(Vec<u8>),
     /// Successful end of the query response.
+    /// After early INSERT data, the connection can enter [`State::Failed`]
+    /// with [`FailureKind::InsertEndedBeforeSchema`].
     EndOfStream,
     /// A server Exception. Terminal in the handshake and pre-query phase and
     /// for the connection-level query cases below, where the connection
     /// becomes [`State::Failed`] with [`FailureKind::ServerException`]. Other
     /// query errors return to [`State::Ready`] after this event is queued.
-    /// Ordinary INSERT errors return to Ready before the schema, provided all
-    /// queued request bytes were taken by the driver. After the schema they
-    /// fail the connection because the server's Native reader may have stopped
-    /// inside an upload block.
+    /// Ordinary INSERT errors return to Ready before the schema if all queued
+    /// request bytes were taken by the driver and no early data was queued.
+    /// After the schema they fail the connection because the server's Native
+    /// reader may have stopped inside an upload block.
     /// Every INSERT Exception discards queued output.
     /// Either way it is the last event of its exchange: no EndOfStream, Log,
     /// or ProfileEvents follows it.
@@ -568,8 +570,11 @@ pub enum Event {
     ///   site, so drivers must still honor transport EOF and I/O failures.
     /// - `TCPHandler::runImpl` sends the Exception before `skipData` drains
     ///   any remaining client Data through the no-column marker. Before the
-    ///   schema, the initial external-table marker suffices. After the schema,
-    ///   the upload marker is required. `NativeReader::read` in
+    ///   schema, the external-table marker suffices without early data.
+    ///   Early upload data reaches `TCPHandler::receivePacketsExpectQuery`
+    ///   as stray Data and the server closes the connection. After the schema,
+    ///   the upload marker is required.
+    ///   `NativeReader::read` in
     ///   `src/Formats/NativeReader.cpp` can fail inside a block, while
     ///   `TCPHandler::processUnexpectedData` starts a fresh reader. The upload
     ///   marker does not establish safe alignment, so the engine retires the
@@ -593,11 +598,15 @@ const _: () = assert!(
 pub enum FailureKind {
     /// The server sent a complete Exception packet in the handshake or
     /// pre-query phase, a connection-level query Exception, or an INSERT
-    /// Exception after the schema or before its request was transferred. The
-    /// server closes in the first cases. An INSERT reader may be misaligned
-    /// or still require draining its upload. Bytes after the Exception are not
-    /// parsed. See [`Event::Exception`] for details.
+    /// Exception after the schema, after queuing early data, or before its
+    /// request was transferred. The server may close or its INSERT reader
+    /// may be misaligned or still require draining its upload. Bytes after
+    /// the Exception are counted and dropped. See [`Event::Exception`].
     ServerException,
+    /// The INSERT succeeded without a schema after early data was queued.
+    /// The engine reports [`Event::EndOfStream`]. If the early data was sent,
+    /// the server reads it as stray Data and closes the connection.
+    InsertEndedBeforeSchema,
     /// Malformed, unexpected, oversized, or truncated input.
     Protocol,
 }
@@ -610,9 +619,10 @@ pub enum State {
     Ready,
     Querying,
     /// An INSERT Query was sent and the engine is waiting for the server's
-    /// sample block.
+    /// sample block. Data can be queued in this phase.
     AwaitingInsertSchema,
-    /// The server's INSERT sample block was received and data may be sent.
+    /// The server's INSERT sample block was received. Consume its event and
+    /// validate the schema before sending further data or the upload terminator.
     Inserting,
     /// The client end-of-data marker was queued and the engine is waiting for
     /// EndOfStream.
@@ -753,11 +763,10 @@ pub enum ProtocolError {
         /// Bytes previously scanned as incomplete.
         buffered: usize,
     },
-    /// Bytes followed a terminal Exception packet. They are counted, not
-    /// parsed. This applies to handshake, pre-query, and terminal query
-    /// Exceptions.
+    /// Bytes followed a terminal Exception or a pre-schema EndOfStream that
+    /// retired the connection. The engine counts and drops them.
     TrailingInput {
-        /// Bytes received after the terminal Exception.
+        /// Bytes received after the terminal packet.
         length: usize,
     },
 }
@@ -834,7 +843,7 @@ impl fmt::Display for ProtocolError {
                 "Native block boundary {consumed} is inside the {buffered} bytes already scanned"
             ),
             Self::TrailingInput { length } => {
-                write!(formatter, "{length} bytes followed the server Exception")
+                write!(formatter, "{length} bytes followed the terminal server packet")
             }
         }
     }
@@ -1103,7 +1112,7 @@ pub struct Connection {
     need: usize,
     /// A packet body being read after its packet code.
     pending: Option<PendingPacket>,
-    /// Bytes received after a terminal Exception, counted and dropped.
+    /// Bytes received after a terminal packet, counted and dropped.
     trailing: usize,
     output: Vec<u8>,
     events: VecDeque<Event>,
@@ -1121,6 +1130,8 @@ pub struct Connection {
     active_query_has_server_packet: bool,
     /// Compression flag snapshotted when the active Query was written.
     active_query_compression: bool,
+    /// Whether INSERT data was queued before the server's sample block.
+    active_query_early_insert_data: bool,
     /// The error that moved the engine to `Failed(Protocol)`, returned again
     /// by `finish`.
     protocol_error: Option<ProtocolError>,
@@ -1228,6 +1239,7 @@ impl Connection {
             active_query_sent_settings: false,
             active_query_has_server_packet: false,
             active_query_compression: false,
+            active_query_early_insert_data: false,
             protocol_error: None,
             finish_result: None,
             input_limit: INPUT_LIMIT,
@@ -1381,19 +1393,19 @@ impl Connection {
     /// Starts an INSERT that may request client Native blocks.
     ///
     /// The queued bytes are the Query packet followed by the empty Data block
-    /// that terminates external tables. Drain the resulting
-    /// [`Event::InsertSchema`] before calling [`Self::insert_data`] or
-    /// [`Self::finish_insert`]. An inline VALUES, INSERT SELECT, or async
-    /// INSERT can instead complete with Progress, ProfileEvents, Log, and
-    /// EndOfStream without a schema. In that case no second client Data marker
-    /// is sent.
+    /// that terminates external tables. [`Self::insert_data`] can queue data
+    /// before the schema. Drain the resulting [`Event::InsertSchema`] and
+    /// validate it before sending more data or calling [`Self::finish_insert`].
+    /// An inline VALUES, INSERT SELECT, or async INSERT can instead complete
+    /// with Progress, ProfileEvents, Log, and EndOfStream without a schema.
     ///
     /// The same Query validation and 64 MiB request limit as [`Self::query`]
     /// apply. A server Exception may end any INSERT phase. If one arrives,
     /// queued upload bytes are discarded so they cannot leak into a later
-    /// exchange. Reuse is allowed before the schema only when all queued
-    /// output was taken, subject to the connection-level error rules in
-    /// [`Event::Exception`].
+    /// exchange. After early data is queued, a pre-schema Exception or
+    /// EndOfStream retires the connection. Without early data, a pre-schema
+    /// Exception permits reuse if all queued output was taken, subject to
+    /// the connection-level rules in [`Event::Exception`].
     pub fn insert(&mut self, query: Query) -> Result<(), ProtocolError> {
         self.start_query(
             query,
@@ -1549,28 +1561,34 @@ impl Connection {
         self.active_query_sent_settings = !query.settings.is_empty();
         self.active_query_has_server_packet = false;
         self.active_query_compression = self.compression;
+        self.active_query_early_insert_data = false;
         self.state = next_state;
         Ok(())
     }
 
     /// Queues one client Data packet for an INSERT.
     ///
+    /// Data can be queued before or after the server's schema. Early blocks
+    /// can reach the server before the driver validates the schema. A
+    /// subsequent pre-schema Exception or EndOfStream retires the connection.
+    ///
     /// `native_block` must be exactly one complete Native block encoded for
     /// this connection's effective revision, with at least one column. The
     /// block is scanned for its boundary and framing but is not decoded or
     /// copied until validation succeeds. A complete or partial
     /// Log/ProfileEvents packet does not block the write; its event may
-    /// remain queued. The InsertSchema event itself must have been consumed,
-    /// and a partial Exception or unknown packet remains a barrier.
+    /// remain queued. Once the schema arrives, its event must be consumed
+    /// before further writes. A partial Exception or unknown packet remains
+    /// a barrier.
     ///
     /// # Errors
     ///
     /// Every error is atomic: output and state are unchanged and the
     /// connection stays usable.
     ///
-    /// - [`ProtocolError::InvalidState`] if the state is not
-    ///   [`State::Inserting`], or a non-telemetry server packet is queued or
-    ///   partly received (the write barrier).
+    /// - [`ProtocolError::InvalidState`] outside [`State::AwaitingInsertSchema`]
+    ///   and [`State::Inserting`], or while a non-telemetry server packet is
+    ///   queued or partly received (the write barrier).
     /// - [`ProtocolError::InvalidInsertBlock`] if the payload is oversized,
     ///   malformed, truncated, concatenated, or has no columns; the
     ///   [`InsertBlockError`] says which.
@@ -1584,7 +1602,7 @@ impl Connection {
     /// flushes `CompressedWriteBuffer` after each Native block, keeping the
     /// packet code and table name outside compression.
     pub fn insert_data(&mut self, native_block: &[u8]) -> Result<(), ProtocolError> {
-        if self.state != State::Inserting {
+        if !matches!(self.state, State::AwaitingInsertSchema | State::Inserting) {
             return Err(ProtocolError::InvalidState {
                 operation: "send INSERT data",
                 state: self.state,
@@ -1687,10 +1705,14 @@ impl Connection {
         } else {
             self.output.extend_from_slice(native_block);
         }
+        self.active_query_early_insert_data |= self.state == State::AwaitingInsertSchema;
         Ok(())
     }
 
     /// Queues the zero-column Data block that ends an INSERT upload.
+    ///
+    /// Validate the schema before calling this method. On a mismatch, close
+    /// the transport without sending the upload terminator.
     ///
     /// The state changes immediately, so the marker can be queued only once
     /// and no later data block can follow it. Success is reported only by a
@@ -1723,8 +1745,8 @@ impl Connection {
     /// queued output not yet returned by [`Self::take_output`], such as
     /// INSERT Data packets, so no client bytes follow malformed server input.
     ///
-    /// Parsing stops at any terminal server Exception (see
-    /// [`Event::Exception`]). Later bytes, in this chunk or in later calls,
+    /// Parsing stops at a terminal server Exception or when an early INSERT
+    /// ends before the schema. Later bytes, in this chunk or in later calls,
     /// are counted without being parsed and `feed` keeps returning `Ok`, so
     /// the outcome never depends on where the stream was split.
     /// [`Self::finish`] reports them as [`ProtocolError::TrailingInput`].
@@ -1766,10 +1788,9 @@ impl Connection {
     ///
     /// EOF closes a `Ready` engine successfully. It is truncation during
     /// handshake, SELECT, INSERT, or Ping, or whenever a packet is incomplete.
-    /// After a terminal server Exception it succeeds unless bytes followed
-    /// the Exception. Reusable SELECT and INSERT exceptions leave the engine
-    /// Ready instead. An INSERT Exception after the schema remains terminal
-    /// because its Native reader may be misaligned. See
+    /// After a terminal server Exception or an early INSERT that ends before
+    /// the schema, EOF succeeds unless bytes followed the terminal packet.
+    /// Reusable SELECT and INSERT exceptions leave the engine Ready. See
     /// [`Event::Exception`] for the reuse rules. After a protocol failure it
     /// returns the error that failed the connection. EOF that fails the
     /// connection discards untaken output, as in [`Self::feed`]. Events queued
@@ -1780,10 +1801,15 @@ impl Connection {
             return result.clone();
         }
         let result = match self.state {
-            State::Failed(FailureKind::ServerException) if self.trailing == 0 => Ok(()),
-            State::Failed(FailureKind::ServerException) => Err(ProtocolError::TrailingInput {
-                length: self.trailing,
-            }),
+            State::Failed(FailureKind::ServerException | FailureKind::InsertEndedBeforeSchema) => {
+                if self.trailing == 0 {
+                    Ok(())
+                } else {
+                    Err(ProtocolError::TrailingInput {
+                        length: self.trailing,
+                    })
+                }
+            }
             // The error that failed the connection, so EOF reports the cause.
             State::Failed(FailureKind::Protocol) => {
                 Err(self
@@ -1861,6 +1887,7 @@ impl Connection {
         self.input = Vec::new();
         self.need = 0;
         self.pending = None;
+        self.active_query_early_insert_data = false;
         // No bytes queued before a fatal protocol error are safe to write.
         // In particular, an INSERT upload must not continue after malformed
         // or unexpected server input.
@@ -1900,7 +1927,10 @@ impl Connection {
     }
 
     fn feed_inner(&mut self, mut bytes: &[u8]) -> Result<(), ProtocolError> {
-        if self.state == State::Failed(FailureKind::ServerException) {
+        if matches!(
+            self.state,
+            State::Failed(FailureKind::ServerException | FailureKind::InsertEndedBeforeSchema)
+        ) {
             self.trailing = self.trailing.saturating_add(bytes.len());
             return Ok(());
         }
@@ -2016,6 +2046,7 @@ impl Connection {
                         );
                         let reusable_phase = self.state == State::Querying
                             || (self.state == State::AwaitingInsertSchema
+                                && !self.active_query_early_insert_data
                                 && self.output.is_empty());
                         let terminal = !reusable_phase
                             || is_terminal_query_exception(
@@ -2032,6 +2063,7 @@ impl Connection {
                         self.active_query_sent_settings = false;
                         self.active_query_has_server_packet = false;
                         self.active_query_compression = false;
+                        self.active_query_early_insert_data = false;
                         let next_state = if terminal {
                             State::Failed(FailureKind::ServerException)
                         } else {
@@ -2168,6 +2200,7 @@ impl Connection {
                 self.active_query_sent_settings = false;
                 self.active_query_has_server_packet = false;
                 self.active_query_compression = false;
+                self.active_query_early_insert_data = false;
                 self.queue_event(Event::EndOfStream, Some(State::Ready));
             }
             (State::AwaitingInsertSchema, SERVER_PACKET_TABLE_COLUMNS) => {
@@ -2198,13 +2231,23 @@ impl Connection {
                 self.active_query_sent_settings = false;
                 self.active_query_has_server_packet = false;
                 self.active_query_compression = false;
+                self.active_query_early_insert_data = false;
                 self.queue_event(Event::EndOfStream, Some(State::Ready));
             }
             (State::AwaitingInsertSchema, SERVER_PACKET_END_OF_STREAM) => {
+                // ClickHouse v26.8.1.2041-lts, src/Server/TCPHandler.cpp:
+                // receivePacketsExpectQuery rejects stray Data after completion.
+                let next_state = if self.active_query_early_insert_data {
+                    self.output.clear();
+                    State::Failed(FailureKind::InsertEndedBeforeSchema)
+                } else {
+                    State::Ready
+                };
                 self.active_query_sent_settings = false;
                 self.active_query_has_server_packet = false;
                 self.active_query_compression = false;
-                self.queue_event(Event::EndOfStream, Some(State::Ready));
+                self.active_query_early_insert_data = false;
+                self.queue_event(Event::EndOfStream, Some(next_state));
             }
             (state, packet) => {
                 return Err(ParseError::Protocol(ProtocolError::UnexpectedPacket {

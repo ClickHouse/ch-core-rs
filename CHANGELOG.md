@@ -7,6 +7,13 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- `ch-tcp-proto`: `insert_data` can send Native blocks before `InsertSchema`.
+  If the server replies with an Exception or EndOfStream before the schema
+  after early data was queued, the connection is no longer reusable.
+  `FailureKind::InsertEndedBeforeSchema` identifies the EndOfStream case.
+  `ProtocolError::TrailingInput` now displays "bytes followed the terminal
+  server packet".
+
 ## v0.3.1
 
 - `ch-tcp-proto`: `Query::with_setting_kind` can send optional settings and

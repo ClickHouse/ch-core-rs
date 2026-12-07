@@ -7,6 +7,9 @@ use ch_core_rs::native::decode::{decode_all_bytes, DecodeOptions};
 use ch_core_rs::native::encode::{encode_block, EncodeOptions};
 use ch_core_rs::schema::{ChType, Field, Schema};
 use ch_tcp_proto::{ClientHello, Connection, Event, FailureKind, Query, State};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
 
 const HELLO: &[u8] =
     include_bytes!("../../../tests/fixtures/tcp_handshake_server_hello_rev54460.packet");
@@ -363,44 +366,42 @@ fn upload_phase_exception_retires_compressed_connection() {
     assert!(connection.take_output().is_empty());
 }
 
-#[test]
-#[ignore = "requires ClickHouse v26.8.1.2041-lts on 127.0.0.1:9000"]
-fn live_compressed_insert_select_round_trip() {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-
-    fn receive(
-        socket: &mut TcpStream,
-        connection: &mut Connection,
-        done: impl Fn(&Event) -> bool,
-    ) -> Vec<Event> {
-        let mut events = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let count = socket.read(&mut buffer).unwrap();
-            assert_ne!(count, 0, "unexpected server EOF");
-            connection.feed(&buffer[..count]).unwrap();
-            let mut complete = false;
-            while let Some(event) = connection.poll_event() {
-                assert!(!matches!(event, Event::Exception(_)), "{event:?}");
-                complete |= done(&event);
-                events.push(event);
-            }
-            if complete {
-                return events;
-            }
+fn live_receive(
+    socket: &mut TcpStream,
+    connection: &mut Connection,
+    done: impl Fn(&Event) -> bool,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let count = socket.read(&mut buffer).unwrap();
+        assert_ne!(count, 0, "unexpected server EOF");
+        connection.feed(&buffer[..count]).unwrap();
+        let mut complete = false;
+        while let Some(event) = connection.poll_event() {
+            assert!(!matches!(event, Event::Exception(_)), "{event:?}");
+            complete |= done(&event);
+            events.push(event);
+        }
+        if complete {
+            return events;
         }
     }
+}
 
-    fn run(socket: &mut TcpStream, connection: &mut Connection, sql: String) -> Vec<Event> {
-        connection.query(Query::new(sql)).unwrap();
-        socket.write_all(&connection.take_output()).unwrap();
-        receive(socket, connection, |event| {
-            matches!(event, Event::EndOfStream)
-        })
-    }
+fn live_query(
+    socket: &mut TcpStream,
+    connection: &mut Connection,
+    sql: impl Into<String>,
+) -> Vec<Event> {
+    connection.query(Query::new(sql)).unwrap();
+    socket.write_all(&connection.take_output()).unwrap();
+    live_receive(socket, connection, |event| {
+        matches!(event, Event::EndOfStream)
+    })
+}
 
+fn live_connect(compressed: bool) -> (TcpStream, Connection) {
     let mut socket = TcpStream::connect("127.0.0.1:9000").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(15)))
@@ -408,38 +409,18 @@ fn live_compressed_insert_select_round_trip() {
     socket
         .set_write_timeout(Some(Duration::from_secs(15)))
         .unwrap();
-    let mut connection = Connection::new(hello()).unwrap().with_compression(true);
+    let mut connection = Connection::new(hello())
+        .unwrap()
+        .with_compression(compressed);
     socket.write_all(&connection.take_output()).unwrap();
-    receive(&mut socket, &mut connection, |event| {
+    live_receive(&mut socket, &mut connection, |event| {
         matches!(event, Event::ServerHello(_))
     });
     socket.write_all(&connection.take_output()).unwrap();
-    let table = format!("ch_core_tcp_compressed_live_{}", std::process::id());
-    run(
-        &mut socket,
-        &mut connection,
-        format!("CREATE TABLE {table} (n UInt64, s String) ENGINE=Memory"),
-    );
-    let expected = batch(&[(13, "user_1\0"), (79, "multibyte_\u{1f980}")]);
-    connection
-        .insert(Query::new(format!("INSERT INTO {table} VALUES")))
-        .unwrap();
-    socket.write_all(&connection.take_output()).unwrap();
-    receive(&mut socket, &mut connection, |event| {
-        matches!(event, Event::InsertSchema(_))
-    });
-    connection.insert_data(&encode(&expected)).unwrap();
-    connection.finish_insert().unwrap();
-    socket.write_all(&connection.take_output()).unwrap();
-    receive(&mut socket, &mut connection, |event| {
-        matches!(event, Event::EndOfStream)
-    });
-    let events = run(
-        &mut socket,
-        &mut connection,
-        format!("SELECT n, s FROM {table} ORDER BY n"),
-    );
-    run(&mut socket, &mut connection, format!("DROP TABLE {table}"));
+    (socket, connection)
+}
+
+fn assert_live_rows(events: &[Event], expected: &ColBatch) {
     let bytes: Vec<u8> = events
         .iter()
         .filter_map(|event| match event {
@@ -453,5 +434,93 @@ fn live_compressed_insert_select_round_trip() {
     options.protocol_revision = 54_460;
     let actual = decode_all_bytes(&bytes, &options).unwrap();
     assert_eq!(actual.chunks.len(), 1);
-    assert_eq!(*actual.chunks[0], expected);
+    assert_eq!(&*actual.chunks[0], expected);
+}
+
+#[test]
+#[ignore = "requires ClickHouse v26.8.1.2041-lts on 127.0.0.1:9000"]
+fn live_compressed_insert_select_round_trip() {
+    let (mut socket, mut connection) = live_connect(true);
+    let table = format!("ch_core_tcp_compressed_live_{}", std::process::id());
+    live_query(
+        &mut socket,
+        &mut connection,
+        format!("CREATE TABLE {table} (n UInt64, s String) ENGINE=Memory"),
+    );
+    let expected = batch(&[(13, "user_1\0"), (79, "multibyte_\u{1f980}")]);
+    connection
+        .insert(Query::new(format!("INSERT INTO {table} VALUES")))
+        .unwrap();
+    socket.write_all(&connection.take_output()).unwrap();
+    live_receive(&mut socket, &mut connection, |event| {
+        matches!(event, Event::InsertSchema(_))
+    });
+    connection.insert_data(&encode(&expected)).unwrap();
+    connection.finish_insert().unwrap();
+    socket.write_all(&connection.take_output()).unwrap();
+    live_receive(&mut socket, &mut connection, |event| {
+        matches!(event, Event::EndOfStream)
+    });
+    let events = live_query(
+        &mut socket,
+        &mut connection,
+        format!("SELECT n, s FROM {table} ORDER BY n"),
+    );
+    live_query(&mut socket, &mut connection, format!("DROP TABLE {table}"));
+    assert_live_rows(&events, &expected);
+}
+
+#[test]
+#[ignore = "requires ClickHouse v26.8.1.2041-lts on 127.0.0.1:9000"]
+fn live_early_insert_round_trip_and_retirement() {
+    let early = encode(&batch(&[(13, "user_1")]));
+    let later = encode(&batch(&[(79, "user_2")]));
+    for compressed in [false, true] {
+        let (mut socket, mut connection) = live_connect(compressed);
+        live_query(
+            &mut socket,
+            &mut connection,
+            "CREATE TEMPORARY TABLE early_insert (n UInt64, s String) ENGINE=Memory",
+        );
+
+        connection
+            .insert(Query::new("INSERT INTO early_insert VALUES"))
+            .unwrap();
+        connection.insert_data(&early).unwrap();
+        socket.write_all(&connection.take_output()).unwrap();
+        let schema = live_receive(&mut socket, &mut connection, |event| {
+            matches!(event, Event::InsertSchema(_))
+        });
+        assert_schema(&schema);
+        assert_eq!(connection.state(), State::Inserting);
+        connection.insert_data(&later).unwrap();
+        connection.finish_insert().unwrap();
+        socket.write_all(&connection.take_output()).unwrap();
+        live_receive(&mut socket, &mut connection, |event| {
+            matches!(event, Event::EndOfStream)
+        });
+        assert_eq!(connection.state(), State::Ready);
+        let rows = live_query(
+            &mut socket,
+            &mut connection,
+            "SELECT n, s FROM early_insert ORDER BY n",
+        );
+        assert_live_rows(&rows, &batch(&[(13, "user_1"), (79, "user_2")]));
+
+        connection
+            .insert(Query::new("INSERT INTO early_insert VALUES (17, 'inline')"))
+            .unwrap();
+        connection.insert_data(&early).unwrap();
+        socket.write_all(&connection.take_output()).unwrap();
+        let events = live_receive(&mut socket, &mut connection, |event| {
+            matches!(event, Event::EndOfStream | Event::InsertSchema(_))
+        });
+        assert!(matches!(events.last(), Some(Event::EndOfStream)));
+        assert_eq!(
+            connection.state(),
+            State::Failed(FailureKind::InsertEndedBeforeSchema)
+        );
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0, "expected server EOF");
+        assert_eq!(connection.finish(), Ok(()));
+    }
 }
