@@ -7,6 +7,8 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+## v0.3.1
+
 - `ch-tcp-proto`: `Query::with_setting_kind` can send optional settings and
   custom settings with a server-configured prefix. `Query::with_setting`
   continues to send important settings.
