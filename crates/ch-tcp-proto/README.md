@@ -423,13 +423,16 @@ upload call.
   pre-query phase: `State::Failed(FailureKind::ServerException)`. At
   `v26.8.1.2041-lts` (`TCPHandler::runImpl`):
   - The handshake catch sends at most one Exception and the connection closes.
-  - `ClientInfo` and wire settings are read before the query context exists.
-    An Exception there is the first query response and the connection closes.
-    Because the packet does not expose the throw site, a first-packet
-    Exception for a query that sent settings fails closed. This covers bad
-    values for known settings as well as unknown names. A later Exception is
-    reusable unless its code is independently terminal. A first-packet SQL
-    syntax error remains reusable when no wire settings were sent.
+  - `TCPHandler::processQuery` reads `ClientInfo` and wire settings before
+    creating the query context. An Exception there is the first query response
+    and the connection closes. Prefix and constraint checks run after context
+    creation. If they fail, the empty Data marker also closes the connection.
+    `TCPHandler::receivePacketsExpectQuery` treats it as unexpected via
+    `processUnexpectedData`, and `runImpl` closes the socket. The engine fails
+    closed on a first-packet Exception whenever the query sent wire settings
+    of any kind. A later Exception is reusable unless its code is independently
+    terminal. A first-packet SQL syntax error remains reusable when no wire
+    settings were sent.
   - The conservative rule also marks a first-packet syntax error terminal when
     that query sent wire settings, even though the server can keep the socket
     open. The packet does not reveal whether the throw happened while reading
@@ -458,9 +461,19 @@ upload call.
   values have no per-field limit: the server reads them with a 1 GiB string
   limit, and the engine bounds only the whole packet, at exactly 64 MiB
   (`QueryOutputTooLarge` reports the packet's true length).
-- Every `Query::with_setting` is sent with `IMPORTANT`, so invalid names or
-  values fail instead of being silently ignored. A binding should validate a
-  forwarded settings map where practical.
+- `Query::with_setting` sends the value as supplied with the `IMPORTANT`
+  flag. `Query::with_setting_kind` also accepts `SettingKind::Optional` for
+  unflagged settings and `SettingKind::Custom` for user-defined settings.
+  At `v26.8.1.2041-lts`, `BaseSettings::read` (`src/Core/BaseSettings.h`)
+  skips unknown unflagged names, including names with a custom settings
+  prefix, and rejects unknown important names.
+  With `SettingKind::Optional`, an invalid value for a known setting or a
+  constraint violation still fails the query and retires the connection.
+  With `SettingKind::Custom`, names that are not builtin settings must use a
+  server-configured prefix.
+  Pass the raw String value, as for an HTTP custom setting. The engine quotes
+  it once for `SettingFieldCustom::parseFromString` (`src/Core/SettingsFields.cpp`),
+  which calls `Field::restoreFromDump` (`src/Core/Field.cpp`).
 - `Query` serializes `initial_address` as `0.0.0.0:0` unless
   `Query::with_initial_address` sets it. For an initial query, the server
   overwrites that field with the connection's real peer address before it is
