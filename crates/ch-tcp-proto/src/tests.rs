@@ -2416,6 +2416,86 @@ fn insert_finish_is_single_use_and_waits_for_end_of_stream() {
 }
 
 #[test]
+fn insert_accepts_progress_after_terminator_at_every_split() {
+    let before = framed_int64_block(&[13]);
+    let after = framed_int64_block(&[79]);
+    let mut completion = vec![SERVER_PACKET_PROFILE_EVENTS as u8, 0];
+    completion.extend_from_slice(&before);
+    completion.extend_from_slice(&progress_packet());
+    completion.extend_from_slice(&[SERVER_PACKET_PROFILE_EVENTS as u8, 0]);
+    completion.extend_from_slice(&after);
+    completion.push(SERVER_PACKET_END_OF_STREAM as u8);
+    let expected = [
+        Event::ProfileEvents(before),
+        Event::Progress(Progress {
+            read_rows: 1,
+            read_bytes: 2,
+            total_rows_to_read: 3,
+            written_rows: 4,
+            written_bytes: 5,
+            elapsed_ns: 6,
+        }),
+        Event::ProfileEvents(after),
+        Event::EndOfStream,
+    ];
+
+    for split in 0..=completion.len() {
+        let mut engine = inserting_engine();
+        engine.finish_insert().unwrap();
+        let _ = engine.take_output();
+        engine.feed(&completion[..split]).unwrap();
+        if split < completion.len() {
+            assert_eq!(engine.state(), State::FinishingInsert, "split {split}");
+        }
+        let mut received = events(&mut engine);
+        engine.feed(&completion[split..]).unwrap();
+        received.extend(events(&mut engine));
+        assert_eq!(received, expected, "split {split}");
+        assert_eq!(engine.state(), State::Ready, "split {split}");
+    }
+}
+
+#[test]
+fn early_insert_finish_accepts_progress_before_and_after_schema_at_every_split() {
+    let schema = framed_int64_block(&[]);
+    let mut response = progress_packet().to_vec();
+    response.extend_from_slice(&data_packet(&schema));
+    response.extend_from_slice(&progress_packet());
+    response.push(SERVER_PACKET_END_OF_STREAM as u8);
+    let progress = Event::Progress(Progress {
+        read_rows: 1,
+        read_bytes: 2,
+        total_rows_to_read: 3,
+        written_rows: 4,
+        written_bytes: 5,
+        elapsed_ns: 6,
+    });
+    let expected = [
+        progress.clone(),
+        Event::InsertSchema(schema),
+        progress,
+        Event::EndOfStream,
+    ];
+
+    for split in 0..=response.len() {
+        let mut engine = ready_engine();
+        engine
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        engine.insert_data(&framed_int64_block(&[13])).unwrap();
+        engine.finish_insert().unwrap();
+        assert_eq!(engine.state(), State::AwaitingInsertSchema);
+        let _ = engine.take_output();
+        engine.feed(&response[..split]).unwrap();
+        let mut received = events(&mut engine);
+        engine.feed(&response[split..]).unwrap();
+        received.extend(events(&mut engine));
+        assert_eq!(received, expected, "split {split}");
+        assert_eq!(engine.state(), State::Ready, "split {split}");
+    }
+}
+
+#[test]
 fn insert_rejects_end_of_stream_table_columns_and_data_during_upload() {
     let cases = [
         (

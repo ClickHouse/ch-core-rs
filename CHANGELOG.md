@@ -9,6 +9,10 @@ version; patch releases remain backward compatible.
 
 - `ch-tcp-proto`: `finish_insert` can queue the INSERT terminator before
   `InsertSchema` after at least one upload block.
+- `ch-tcp-proto`: Fix TCP INSERT failing with
+  `unexpected server packet 3 in state FinishingInsert` on affected ClickHouse
+  26.2, 26.3, and 26.4 releases. These releases send Progress after the INSERT
+  terminator. The server may have already committed the rows.
 
 ## v0.3.2
 
