@@ -399,6 +399,36 @@ fn captured_insert_replays_every_split_and_bytewise() {
     }
 }
 
+#[test]
+fn captured_insert_replays_with_first_block_before_schema() {
+    let capture = CAPTURES
+        .iter()
+        .find(|capture| capture.label == "multi")
+        .unwrap();
+    let oracle = ORACLES
+        .iter()
+        .find(|oracle| oracle.label == capture.label)
+        .unwrap();
+    let blocks = encoded_blocks(capture);
+    let mut connection = start(capture);
+    connection.insert_data(&blocks[0]).unwrap();
+    let mut output = connection.take_output();
+    assert_eq!(output, capture.upload[..blocks[0].len() + 2]);
+    let schema = feed_chunks(&mut connection, capture.schema, std::iter::repeat(1));
+    assert_oracle(capture.schema, &schema, oracle.schema);
+    assert_eq!(connection.state(), State::Inserting);
+    let midupload = feed_chunks(&mut connection, capture.midupload, []);
+    assert_oracle(capture.midupload, &midupload, oracle.midupload);
+    connection.insert_data(&blocks[1]).unwrap();
+    output.extend(connection.take_output());
+    assert_eq!(output, capture.upload);
+    connection.finish_insert().unwrap();
+    assert_eq!(connection.take_output(), capture.finish);
+    let completion = feed_chunks(&mut connection, capture.completion, std::iter::repeat(1));
+    assert_oracle(capture.completion, &completion, oracle.completion);
+    assert_eq!(connection.state(), State::Ready);
+}
+
 /// The live probe may observe the constraint Exception before it sends the
 /// terminator. Exercise that stage ordering even when the committed capture
 /// happened to receive the same Exception after its terminator.

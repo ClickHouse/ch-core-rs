@@ -337,7 +337,7 @@ parse SQL to classify statements.
 
 | Statement | Entry point | Response |
 |-----------|-------------|----------|
-| `INSERT INTO t (n) VALUES` with Native blocks supplied later | `insert` | `InsertSchema`, then upload, then EndOfStream |
+| `INSERT INTO t (n) VALUES` with Native blocks supplied by the client | `insert` | `InsertSchema`, upload, EndOfStream. Upload may start before the schema. |
 | `INSERT INTO t VALUES (13), (79)` | `query` or `insert` | Completion without an upload schema |
 | `INSERT INTO t SELECT ...` | `query` or `insert` | Completion without an upload schema |
 | Inline data with `async_insert=1` | `query` or `insert` | Completion without an upload schema |
@@ -353,9 +353,16 @@ success without waiting for `InsertSchema` or calling `finish_insert`.
 
 Call `insert(Query::new("INSERT INTO t VALUES"))` on a drained, `Ready`
 connection. This queues the Query and the empty Data block that ends external
-input. Take and flush the output, then feed server bytes and drain events until
-`Event::InsertSchema`, EndOfStream, or Exception arrives. The schema payload is
-one zero-row Native block with column headers, decoded at `effective_revision()`
+input. You can call `insert_data` in `AwaitingInsertSchema` to queue data
+behind that marker and save a round trip. Send early data only for a statement
+known to take client blocks. A statement without an upload, such as
+`INSERT ... SELECT`, can be cancelled by it: at v26.8.1.2041-lts
+`TCPHandler::receivePacketsExpectCancel` reads the early Data while the
+statement runs and closes the connection without an Exception or EndOfStream,
+so `finish()` returns `UnexpectedEof`. Take and flush the output, then feed
+server bytes and drain events until `Event::InsertSchema`, EndOfStream, or
+Exception arrives. The schema payload is one zero-row Native block with
+column headers, decoded at `effective_revision()`
 just like a Data payload. The connection moves from `AwaitingInsertSchema` to
 `Inserting`. An optional `Event::TableColumns` carries default-expression
 metadata as raw bytes before the schema. Drivers may ignore it when supplying
@@ -377,14 +384,20 @@ columns, fill omitted columns, drop unknown columns, and coerce mismatched
 types. A zero-row block with columns is valid upload data and does not end the
 upload.
 
-Call `finish_insert()` once to queue the empty Data end marker and enter
+Validate the schema before calling `finish_insert()`. A schema mismatch
+requires closing the socket without sending the upload end marker. Rows that
+the server has already committed can survive the close. Once in `Inserting`,
+`finish_insert()` queues that empty Data marker and enters
 `FinishingInsert`. Flush it, then keep feeding and draining through
 `Event::EndOfStream`. Log and ProfileEvents may arrive during the exchange. An
 Exception at any phase is an `Event::Exception`; stop uploading and report it.
-INSERT Exceptions discard queued upload bytes. An Exception before the schema
-permits reuse when all queued output has been taken and flushed, subject to
-the terminal-code and first-response settings rules below. An Exception after
-the schema always retires the connection, including after `finish_insert`.
+INSERT Exceptions discard queued upload bytes. After `insert_data` succeeds
+before the schema, an Exception or EndOfStream before the schema retires the
+connection. EndOfStream still reports successful statement completion. Without
+early data, a pre-schema Exception permits reuse when all queued output has
+been taken and flushed, subject to the terminal-code and first-response
+settings rules below. An Exception after the schema always retires the
+connection, including after `finish_insert`.
 The server may have stopped reading inside a block, so sending the terminator
 does not establish safe alignment. An Exception while the initial request
 remains queued also retires it. Protocol failures, including a
@@ -397,12 +410,12 @@ means transport EOF, not end of INSERT input.
 Uncompressed outbound blocks use one scan and one copy into the output queue.
 Compressed blocks use the same scan, then write LZ4 frames into the queue. The
 engine does not materialize rows or re-encode values. Take output between
-blocks to bound queued upload memory. After consuming `InsertSchema`, upload
-and finish calls can proceed while Log or ProfileEvents packets are partially
-received or queued. Drivers should still feed and drain incoming events
-regularly. A partly received Exception or unidentified packet blocks upload
-until it is parsed, so a known pending failure cannot be bypassed by another
-upload call.
+blocks to bound queued upload memory. Upload calls can proceed while Log or
+ProfileEvents packets are partially received or queued. The same applies to
+`finish_insert` after consuming `InsertSchema`. Drivers should still feed and
+drain incoming events regularly. Any other partly received or undrained packet,
+including TableColumns and Progress before the schema, blocks upload until it
+is drained.
 
 ## Contract
 
@@ -508,11 +521,10 @@ upload call.
 - `ServerHello::timezone` is the server timezone, the TCP counterpart of HTTP's
   `X-ClickHouse-Timezone` header. Use it for `DateTime` columns that declare
   no timezone.
-- Bytes after any terminal Exception are counted, never parsed, and `feed`
-  keeps returning `Ok`. `finish` then returns `TrailingInput` if any bytes
-  followed, otherwise `Ok`. This includes handshake, pre-query, and terminal
-  query Exceptions, and does not depend on how the stream was split into
-  chunks.
+- After a terminal Exception or an EndOfStream that retires an early INSERT,
+  `feed` counts and drops later bytes and returns `Ok`. `finish` returns
+  `TrailingInput` if any bytes followed, otherwise `Ok`, regardless of how
+  the stream was split into chunks.
 - `ping` is rejected with `InvalidState` while any server packet is partly
   received, even though `state()` still reports `Ready`. Otherwise a Pong
   whose packet code straddled the `ping` call would be accepted as its reply,
