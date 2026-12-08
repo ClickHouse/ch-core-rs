@@ -242,6 +242,8 @@ def main():
         "midupload": [[(13, "user_1")], [(79, "user_2")]],
         "inline_values": [], "insert_select": [], "inline_async": [],
     }
+    if args.cases and PROGRESS_CASE in args.cases and len(args.cases) > 1:
+        parser.error(f"capture {PROGRESS_CASE} alone on {PROGRESS_VERSION}")
     capture_progress = args.cases == [PROGRESS_CASE]
     if capture_progress:
         cases = {PROGRESS_CASE: [[(13, "user_1")]]}
