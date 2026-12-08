@@ -524,3 +524,39 @@ fn live_early_insert_round_trip_and_retirement() {
         assert_eq!(connection.finish(), Ok(()));
     }
 }
+
+#[test]
+#[ignore = "requires ClickHouse v26.8.1.2041-lts on 127.0.0.1:9000"]
+fn live_insert_upload_and_terminator_before_schema() {
+    let early = encode(&batch(&[(13, "user_1")]));
+    let later = encode(&batch(&[(79, "user_2")]));
+    for compressed in [false, true] {
+        let (mut socket, mut connection) = live_connect(compressed);
+        live_query(
+            &mut socket,
+            &mut connection,
+            "CREATE TEMPORARY TABLE early_insert (n UInt64, s String) ENGINE=Memory",
+        );
+
+        connection
+            .insert(Query::new("INSERT INTO early_insert VALUES"))
+            .unwrap();
+        connection.insert_data(&early).unwrap();
+        connection.insert_data(&later).unwrap();
+        connection.finish_insert().unwrap();
+        assert_eq!(connection.state(), State::AwaitingInsertSchema);
+        socket.write_all(&connection.take_output()).unwrap();
+        let events = live_receive(&mut socket, &mut connection, |event| {
+            matches!(event, Event::EndOfStream)
+        });
+        assert_schema(&events);
+        assert!(matches!(events.last(), Some(Event::EndOfStream)));
+        assert_eq!(connection.state(), State::Ready);
+        let rows = live_query(
+            &mut socket,
+            &mut connection,
+            "SELECT n, s FROM early_insert ORDER BY n",
+        );
+        assert_live_rows(&rows, &batch(&[(13, "user_1"), (79, "user_2")]));
+    }
+}

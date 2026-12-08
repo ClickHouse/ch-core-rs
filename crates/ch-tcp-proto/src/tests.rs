@@ -2063,13 +2063,6 @@ fn early_insert_data_allows_schema_and_normal_completion() {
         response.extend_from_slice(&block);
         engine.feed(&response[..2]).unwrap();
         engine.insert_data(&block).unwrap();
-        assert_eq!(
-            engine.finish_insert(),
-            Err(ProtocolError::InvalidState {
-                operation: "finish INSERT",
-                state: State::AwaitingInsertSchema,
-            })
-        );
         assert!(!engine.take_output().is_empty());
         response.extend(if compressed {
             compressed_packet(SERVER_PACKET_DATA, &[&schema])
@@ -2125,49 +2118,162 @@ fn early_insert_data_allows_schema_and_normal_completion() {
 }
 
 #[test]
+fn early_insert_finish_matches_finish_after_schema() {
+    let block = framed_int64_block(&[13, 79]);
+    let schema = framed_int64_block(&[]);
+    for compressed in [false, true] {
+        let mut engine = ready_engine().with_compression(compressed);
+        engine
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        let request = engine.output.clone();
+        assert_eq!(
+            engine.finish_insert(),
+            Err(ProtocolError::InvalidState {
+                operation: "finish INSERT",
+                state: State::AwaitingInsertSchema,
+            })
+        );
+        assert_eq!(engine.take_output(), request);
+        engine.insert_data(&block).unwrap();
+        assert!(!engine.take_output().is_empty());
+        let table_columns = table_columns_packet("", "columns format version: 1\n");
+        engine.feed(&table_columns[..1]).unwrap();
+        let blocked = Err(ProtocolError::InvalidState {
+            operation:
+                "finish INSERT while a non-telemetry server packet is queued or partly received",
+            state: State::AwaitingInsertSchema,
+        });
+        assert_eq!(engine.finish_insert(), blocked);
+        engine.feed(&table_columns[1..]).unwrap();
+        assert_eq!(engine.finish_insert(), blocked);
+        assert!(engine.take_output().is_empty());
+        assert!(matches!(
+            engine.poll_event(),
+            Some(Event::TableColumns { .. })
+        ));
+        engine.finish_insert().unwrap();
+        assert_eq!(engine.state(), State::AwaitingInsertSchema);
+        assert_eq!(
+            engine.insert_data(&block),
+            Err(ProtocolError::InvalidState {
+                operation: "send INSERT data after finish_insert",
+                state: State::AwaitingInsertSchema,
+            })
+        );
+        assert_eq!(
+            engine.finish_insert(),
+            Err(ProtocolError::InvalidState {
+                operation: "finish INSERT twice",
+                state: State::AwaitingInsertSchema,
+            })
+        );
+
+        let mut regular = if compressed {
+            compressed_inserting_engine()
+        } else {
+            inserting_engine()
+        };
+        regular.finish_insert().unwrap();
+        assert_eq!(engine.take_output(), regular.take_output());
+
+        let response = if compressed {
+            compressed_packet(SERVER_PACKET_DATA, &[&schema])
+        } else {
+            data_packet(&schema)
+        };
+        for byte in &response[..response.len() - 1] {
+            engine.feed(std::slice::from_ref(byte)).unwrap();
+            assert_eq!(engine.state(), State::AwaitingInsertSchema);
+            assert!(engine.poll_event().is_none());
+        }
+        engine.feed(&response[response.len() - 1..]).unwrap();
+        assert_eq!(engine.state(), State::FinishingInsert);
+        assert_eq!(events(&mut engine), [Event::InsertSchema(schema.clone())]);
+        engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+        assert_eq!(events(&mut engine), [Event::EndOfStream]);
+        assert_eq!(engine.state(), State::Ready);
+
+        engine
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        assert!(matches!(
+            engine.finish_insert(),
+            Err(ProtocolError::InvalidState { .. })
+        ));
+        engine.insert_data(&block).unwrap();
+        assert!(!engine.take_output().is_empty());
+        engine.feed(&response).unwrap();
+        assert_eq!(engine.state(), State::Inserting);
+        assert_eq!(events(&mut engine), [Event::InsertSchema(schema.clone())]);
+        engine.finish_insert().unwrap();
+    }
+}
+
+#[test]
 fn early_insert_data_retires_connection_on_pre_schema_exception() {
     let failure = exception(241, b"DB::Exception", b"insert failed", b"", 0);
-    for compressed in [false, true] {
-        for split in 0..=failure.len() {
-            let mut engine = ready_engine().with_compression(compressed);
-            engine
-                .insert(Query::new("INSERT INTO missing VALUES"))
-                .unwrap();
-            assert!(!engine.take_output().is_empty());
-            engine.insert_data(&framed_int64_block(&[13])).unwrap();
-            assert!(!engine.take_output().is_empty());
-            engine.feed(&failure[..split]).unwrap();
-            engine.feed(&failure[split..]).unwrap();
-            assert!(matches!(
-                events(&mut engine).as_slice(),
-                [Event::Exception(error)] if error.code == 241
-            ));
-            assert_eq!(engine.state(), EXCEPTION_FAILED);
-            assert!(engine.take_output().is_empty());
+    for finish in [false, true] {
+        for transfer in [false, true] {
+            for compressed in [false, true] {
+                for split in 0..=failure.len() {
+                    let mut engine = ready_engine().with_compression(compressed);
+                    engine
+                        .insert(Query::new("INSERT INTO missing VALUES"))
+                        .unwrap();
+                    assert!(!engine.take_output().is_empty());
+                    engine.insert_data(&framed_int64_block(&[13])).unwrap();
+                    if finish {
+                        engine.finish_insert().unwrap();
+                    }
+                    if transfer {
+                        assert!(!engine.take_output().is_empty());
+                    }
+                    engine.feed(&failure[..split]).unwrap();
+                    engine.feed(&failure[split..]).unwrap();
+                    assert!(matches!(
+                        events(&mut engine).as_slice(),
+                        [Event::Exception(error)] if error.code == 241
+                    ));
+                    assert_eq!(engine.state(), EXCEPTION_FAILED);
+                    assert!(engine.take_output().is_empty());
+                }
+            }
         }
     }
 }
 
 #[test]
 fn early_insert_data_retires_connection_on_pre_schema_end_of_stream() {
-    for transfer in [false, true] {
-        let mut engine = awaiting_insert_schema_engine(MIN_MAX_BLOCK_BYTES);
-        engine.insert_data(&framed_int64_block(&[13])).unwrap();
-        if transfer {
-            assert!(!engine.take_output().is_empty());
+    for finish in [false, true] {
+        for compressed in [false, true] {
+            for transfer in [false, true] {
+                let mut engine = ready_engine().with_compression(compressed);
+                engine
+                    .insert(Query::new("INSERT INTO items VALUES"))
+                    .unwrap();
+                let _ = engine.take_output();
+                engine.insert_data(&framed_int64_block(&[13])).unwrap();
+                if finish {
+                    engine.finish_insert().unwrap();
+                }
+                if transfer {
+                    assert!(!engine.take_output().is_empty());
+                }
+                engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+                assert_eq!(events(&mut engine), [Event::EndOfStream]);
+                assert_eq!(
+                    engine.state(),
+                    State::Failed(FailureKind::InsertEndedBeforeSchema)
+                );
+                assert!(engine.take_output().is_empty());
+                assert!(matches!(
+                    engine.query(Query::new("SELECT 79")),
+                    Err(ProtocolError::InvalidState { .. })
+                ));
+                assert_eq!(engine.finish(), Ok(()));
+            }
         }
-        engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
-        assert_eq!(events(&mut engine), [Event::EndOfStream]);
-        assert_eq!(
-            engine.state(),
-            State::Failed(FailureKind::InsertEndedBeforeSchema)
-        );
-        assert!(engine.take_output().is_empty());
-        assert!(matches!(
-            engine.query(Query::new("SELECT 79")),
-            Err(ProtocolError::InvalidState { .. })
-        ));
-        assert_eq!(engine.finish(), Ok(()));
     }
 }
 

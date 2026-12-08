@@ -494,8 +494,9 @@ pub enum Event {
     /// The zero-row Native header block the server requests for an INSERT.
     ///
     /// This is separate from [`Event::Data`] so a driver cannot accidentally
-    /// treat the INSERT sample block as SELECT result data. After this event,
-    /// [`Connection::insert_data`] accepts client blocks.
+    /// treat the INSERT sample block as SELECT result data. After draining
+    /// this event, [`Connection::insert_data`] accepts client blocks while
+    /// the upload is open.
     InsertSchema(Vec<u8>),
     /// Textual INSERT column metadata sent before [`Event::InsertSchema`]
     /// when omitted-field defaults are enabled.
@@ -622,13 +623,15 @@ pub enum State {
     Ready,
     Querying,
     /// An INSERT Query was sent and the engine is waiting for the server's
-    /// sample block. Data can be queued in this phase.
+    /// sample block. For statements known to take client blocks, the driver
+    /// can queue the whole upload and, after at least one block, the terminator.
+    /// Once [`Connection::finish_insert`] succeeds, all upload calls are rejected.
     AwaitingInsertSchema,
     /// The server's INSERT sample block was received. Consume its event and
     /// validate the schema before sending further data or the upload terminator.
     Inserting,
-    /// The client end-of-data marker was queued and the engine is waiting for
-    /// EndOfStream.
+    /// The server's INSERT sample block was received, the client terminator
+    /// was queued, and the engine is waiting for EndOfStream.
     FinishingInsert,
     AwaitingPong,
     Failed(FailureKind),
@@ -1135,6 +1138,8 @@ pub struct Connection {
     active_query_compression: bool,
     /// Whether INSERT data was queued before the server's sample block.
     active_query_early_insert_data: bool,
+    /// Whether the INSERT terminator was queued before the sample block.
+    active_query_early_insert_finish: bool,
     /// The error that moved the engine to `Failed(Protocol)`, returned again
     /// by `finish`.
     protocol_error: Option<ProtocolError>,
@@ -1243,6 +1248,7 @@ impl Connection {
             active_query_has_server_packet: false,
             active_query_compression: false,
             active_query_early_insert_data: false,
+            active_query_early_insert_finish: false,
             protocol_error: None,
             finish_result: None,
             input_limit: INPUT_LIMIT,
@@ -1397,8 +1403,9 @@ impl Connection {
     ///
     /// The queued bytes are the Query packet followed by the empty Data block
     /// that terminates external tables. [`Self::insert_data`] can queue data
-    /// before the schema. Drain the resulting [`Event::InsertSchema`] and
-    /// validate it before sending more data or calling [`Self::finish_insert`].
+    /// before the schema, followed by [`Self::finish_insert`] to end the upload.
+    /// If the schema needs validation before further writes, wait for
+    /// [`Event::InsertSchema`].
     /// An inline VALUES, INSERT SELECT, or async INSERT can instead complete
     /// with Progress, ProfileEvents, Log, and EndOfStream without a schema.
     ///
@@ -1565,6 +1572,7 @@ impl Connection {
         self.active_query_has_server_packet = false;
         self.active_query_compression = self.compression;
         self.active_query_early_insert_data = false;
+        self.active_query_early_insert_finish = false;
         self.state = next_state;
         Ok(())
     }
@@ -1590,8 +1598,8 @@ impl Connection {
     /// connection stays usable.
     ///
     /// - [`ProtocolError::InvalidState`] outside [`State::AwaitingInsertSchema`]
-    ///   and [`State::Inserting`], or while a non-telemetry server packet is
-    ///   queued or partly received (the write barrier).
+    ///   and [`State::Inserting`], after the terminator is queued, or while a
+    ///   non-telemetry server packet is queued or partly received (the write barrier).
     /// - [`ProtocolError::InvalidInsertBlock`] if the payload is oversized,
     ///   malformed, truncated, concatenated, or has no columns; the
     ///   [`InsertBlockError`] says which.
@@ -1605,6 +1613,12 @@ impl Connection {
     /// flushes `CompressedWriteBuffer` after each Native block, keeping the
     /// packet code and table name outside compression.
     pub fn insert_data(&mut self, native_block: &[u8]) -> Result<(), ProtocolError> {
+        if self.active_query_early_insert_finish {
+            return Err(ProtocolError::InvalidState {
+                operation: "send INSERT data after finish_insert",
+                state: self.state,
+            });
+        }
         if !matches!(self.state, State::AwaitingInsertSchema | State::Inserting) {
             return Err(ProtocolError::InvalidState {
                 operation: "send INSERT data",
@@ -1714,14 +1728,27 @@ impl Connection {
 
     /// Queues the zero-column Data block that ends an INSERT upload.
     ///
-    /// Validate the schema before calling this method. On a mismatch, close
-    /// the transport without sending the upload terminator.
+    /// Call in [`State::Inserting`] after draining the schema event, or in
+    /// [`State::AwaitingInsertSchema`] after queuing at least one data block.
+    /// The same write barrier as [`Self::insert_data`] applies.
+    /// Send early data only for statements known to take client blocks.
+    /// If the terminator is sent before the schema arrives, checking the
+    /// schema can no longer prevent an INSERT with mismatched columns.
     ///
-    /// The state changes immediately, so the marker can be queued only once
-    /// and no later data block can follow it. Success is reported only by a
-    /// server [`Event::EndOfStream`].
+    /// The terminator can be queued only once and no later data block can
+    /// follow it. The state becomes [`State::FinishingInsert`] once the
+    /// schema has arrived and the terminator is queued. Success is reported
+    /// by a server [`Event::EndOfStream`].
     pub fn finish_insert(&mut self) -> Result<(), ProtocolError> {
-        if self.state != State::Inserting {
+        if self.active_query_early_insert_finish {
+            return Err(ProtocolError::InvalidState {
+                operation: "finish INSERT twice",
+                state: self.state,
+            });
+        }
+        let early_finish =
+            self.state == State::AwaitingInsertSchema && self.active_query_early_insert_data;
+        if self.state != State::Inserting && !early_finish {
             return Err(ProtocolError::InvalidState {
                 operation: "finish INSERT",
                 state: self.state,
@@ -1735,7 +1762,11 @@ impl Connection {
             });
         }
         put_empty_data_packet(&mut self.output, self.active_query_compression);
-        self.state = State::FinishingInsert;
+        if early_finish {
+            self.active_query_early_insert_finish = true;
+        } else {
+            self.state = State::FinishingInsert;
+        }
         Ok(())
     }
 
@@ -1891,6 +1922,7 @@ impl Connection {
         self.need = 0;
         self.pending = None;
         self.active_query_early_insert_data = false;
+        self.active_query_early_insert_finish = false;
         // No bytes queued before a fatal protocol error are safe to write.
         // In particular, an INSERT upload must not continue after malformed
         // or unexpected server input.
@@ -2067,6 +2099,7 @@ impl Connection {
                         self.active_query_has_server_packet = false;
                         self.active_query_compression = false;
                         self.active_query_early_insert_data = false;
+                        self.active_query_early_insert_finish = false;
                         let next_state = if terminal {
                             State::Failed(FailureKind::ServerException)
                         } else {
@@ -2093,9 +2126,14 @@ impl Connection {
                                     ProtocolError::InvalidInsertSchema,
                                 ));
                             }
+                            let next_state = if self.active_query_early_insert_finish {
+                                State::FinishingInsert
+                            } else {
+                                State::Inserting
+                            };
                             self.queue_event(
                                 Event::InsertSchema(completed.native),
-                                Some(State::Inserting),
+                                Some(next_state),
                             );
                         } else if !(completed.kind == BlockKind::Data
                             && completed.is_empty_sentinel)
@@ -2204,6 +2242,7 @@ impl Connection {
                 self.active_query_has_server_packet = false;
                 self.active_query_compression = false;
                 self.active_query_early_insert_data = false;
+                self.active_query_early_insert_finish = false;
                 self.queue_event(Event::EndOfStream, Some(State::Ready));
             }
             (State::AwaitingInsertSchema, SERVER_PACKET_TABLE_COLUMNS) => {
@@ -2235,6 +2274,7 @@ impl Connection {
                 self.active_query_has_server_packet = false;
                 self.active_query_compression = false;
                 self.active_query_early_insert_data = false;
+                self.active_query_early_insert_finish = false;
                 self.queue_event(Event::EndOfStream, Some(State::Ready));
             }
             (State::AwaitingInsertSchema, SERVER_PACKET_END_OF_STREAM) => {
@@ -2250,6 +2290,7 @@ impl Connection {
                 self.active_query_has_server_packet = false;
                 self.active_query_compression = false;
                 self.active_query_early_insert_data = false;
+                self.active_query_early_insert_finish = false;
                 self.queue_event(Event::EndOfStream, Some(next_state));
             }
             (state, packet) => {
