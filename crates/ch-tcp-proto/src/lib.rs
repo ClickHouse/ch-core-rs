@@ -1613,9 +1613,13 @@ impl Connection {
     /// flushes `CompressedWriteBuffer` after each Native block, keeping the
     /// packet code and table name outside compression.
     pub fn insert_data(&mut self, native_block: &[u8]) -> Result<(), ProtocolError> {
-        if !matches!(self.state, State::AwaitingInsertSchema | State::Inserting)
-            || self.active_query_early_insert_finish
-        {
+        if self.active_query_early_insert_finish {
+            return Err(ProtocolError::InvalidState {
+                operation: "send INSERT data after finish_insert",
+                state: self.state,
+            });
+        }
+        if !matches!(self.state, State::AwaitingInsertSchema | State::Inserting) {
             return Err(ProtocolError::InvalidState {
                 operation: "send INSERT data",
                 state: self.state,
@@ -1736,9 +1740,14 @@ impl Connection {
     /// schema has arrived and the terminator is queued. Success is reported
     /// by a server [`Event::EndOfStream`].
     pub fn finish_insert(&mut self) -> Result<(), ProtocolError> {
-        let early_finish = self.state == State::AwaitingInsertSchema
-            && self.active_query_early_insert_data
-            && !self.active_query_early_insert_finish;
+        if self.active_query_early_insert_finish {
+            return Err(ProtocolError::InvalidState {
+                operation: "finish INSERT twice",
+                state: self.state,
+            });
+        }
+        let early_finish =
+            self.state == State::AwaitingInsertSchema && self.active_query_early_insert_data;
         if self.state != State::Inserting && !early_finish {
             return Err(ProtocolError::InvalidState {
                 operation: "finish INSERT",

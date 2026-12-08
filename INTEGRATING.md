@@ -175,11 +175,12 @@ insert. Wait for the schema before calling `finish_insert` if validation must
 happen first.
 
 Flush the terminator and continue reading through EndOfStream or Exception.
-`finish` marks transport EOF. Upload calls can continue through partial or
-queued Log and ProfileEvents packets. Drain other packets before continuing
-the upload, including `InsertSchema` and TableColumns. TableColumns metadata
-preserves raw bytes, including non-UTF-8 literals. Its retention cap can
-truncate the metadata without failing the upload.
+`finish` marks transport EOF and does not finish an upload. Upload calls can
+continue through partial or queued Log and ProfileEvents packets. Drain other
+packets before continuing the upload, including `InsertSchema` and
+TableColumns. TableColumns metadata preserves raw bytes, including non-UTF-8
+literals. Its retention cap can truncate the metadata without failing the
+upload.
 
 An Exception after the schema fails the connection, including after
 `finish_insert`. Once early data is queued, an Exception or EndOfStream before

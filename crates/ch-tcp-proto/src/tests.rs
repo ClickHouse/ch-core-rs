@@ -2154,17 +2154,17 @@ fn early_insert_finish_matches_finish_after_schema() {
         ));
         engine.finish_insert().unwrap();
         assert_eq!(engine.state(), State::AwaitingInsertSchema);
-        assert!(matches!(
+        assert_eq!(
             engine.insert_data(&block),
             Err(ProtocolError::InvalidState {
+                operation: "send INSERT data after finish_insert",
                 state: State::AwaitingInsertSchema,
-                ..
             })
-        ));
+        );
         assert_eq!(
             engine.finish_insert(),
             Err(ProtocolError::InvalidState {
-                operation: "finish INSERT",
+                operation: "finish INSERT twice",
                 state: State::AwaitingInsertSchema,
             })
         );
