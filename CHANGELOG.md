@@ -7,6 +7,8 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+## v0.3.3
+
 - `ch-tcp-proto`: `finish_insert` can queue the INSERT terminator before
   `InsertSchema` after at least one upload block.
 - `ch-tcp-proto`: Fix TCP INSERT failing with
