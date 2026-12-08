@@ -788,7 +788,7 @@ pub(crate) fn is_ascii_identifier(name: &str) -> bool {
 /// `isValidIdentifier` excludes before the keyword list, since a bare NULL
 /// would read back as the NULL keyword), and not one of the case-insensitive
 /// keywords the server always quotes.
-fn is_bare_identifier(name: &str) -> bool {
+pub(crate) fn is_bare_identifier(name: &str) -> bool {
     // Any-case "null" is excluded by isValidIdentifier itself; the keyword set
     // below is what writeProbablyBackQuotedString additionally quotes even
     // though the shape is a valid identifier (case-insensitive).

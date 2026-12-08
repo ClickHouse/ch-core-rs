@@ -1036,12 +1036,8 @@ fn read_dynamic_state(
     let mut names = std::collections::BTreeSet::new();
     for _ in 0..count {
         let entry = if options.types_in_binary_format {
-            let ty = read_binary_type(reader).map_err(|error| match error {
-                BinaryTypeError::Io(error) => DecodeError::Io(error),
-                BinaryTypeError::Invalid(reason) | BinaryTypeError::Unsupported(reason) => {
-                    invalid_dynamic(column, reason)
-                }
-            })?;
+            let ty = read_binary_type(reader)
+                .map_err(|error| dynamic_binary_type_error(error, column, max_types))?;
             dynamic_type_entry(ty, None, &mut names, column)?
         } else {
             let name = reader.read_varint_string()?;
@@ -4389,13 +4385,23 @@ fn push_prefix_type(tasks: &mut Vec<PrefixScanTask>, ch_type: ChType, depth: usi
 }
 
 fn parse_complete_binary_type(bytes: &[u8], column: &str) -> Result<ChType, DecodeError> {
+    parse_complete_binary_type_with(bytes, column, |error| binary_type_error(error, column))
+}
+
+/// Parse a scanned binary type descriptor, mapping non-io parse errors with
+/// `map_error`.
+fn parse_complete_binary_type_with(
+    bytes: &[u8],
+    column: &str,
+    map_error: impl FnOnce(BinaryTypeError) -> DecodeError,
+) -> Result<ChType, DecodeError> {
     let mut descriptor = ByteReader::new(bytes);
     let parsed = read_binary_type(&mut descriptor).map_err(|error| match error {
         BinaryTypeError::Io(error) => DecodeError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("binary type boundary scanner/parser mismatch: {error}"),
         )),
-        other => binary_type_error(other, column),
+        other => map_error(other),
     })?;
     if descriptor.position() != bytes.len() {
         return Err(DecodeError::Io(io::Error::new(
@@ -4408,6 +4414,19 @@ fn parse_complete_binary_type(bytes: &[u8], column: &str) -> Result<ChType, Deco
         )));
     }
     Ok(parsed)
+}
+
+/// Map a Dynamic binary type entry error. Unsupported entries report the
+/// Dynamic column type.
+fn dynamic_binary_type_error(error: BinaryTypeError, column: &str, max_types: u8) -> DecodeError {
+    match error {
+        BinaryTypeError::Io(error) => DecodeError::Io(error),
+        BinaryTypeError::Invalid(reason) => invalid_dynamic(column, reason),
+        BinaryTypeError::Unsupported(_) => DecodeError::UnsupportedType {
+            column: column.to_string(),
+            type_name: ChType::Dynamic { max_types }.to_string(),
+        },
+    }
 }
 
 fn binary_type_error(error: BinaryTypeError, column: &str) -> DecodeError {
@@ -4598,15 +4617,19 @@ fn scan_prefix_task(
                                 state.prefix_tasks.push(PrefixScanTask::Dynamic(dynamic));
                                 return Err(error.into());
                             }
-                            BinaryTypeError::Io(error) => return Err(error.into()),
-                            BinaryTypeError::Invalid(reason)
-                            | BinaryTypeError::Unsupported(reason) => {
-                                return Err(invalid_dynamic(&state.column, reason))
+                            error => {
+                                return Err(dynamic_binary_type_error(
+                                    error,
+                                    &state.column,
+                                    dynamic.max_types,
+                                ))
                             }
                         }
                     }
                     let bytes = reader.consumed_slice(start)?;
-                    let parsed = parse_complete_binary_type(bytes, &state.column)?;
+                    let parsed = parse_complete_binary_type_with(bytes, &state.column, |error| {
+                        dynamic_binary_type_error(error, &state.column, dynamic.max_types)
+                    })?;
                     dynamic.binary_start = None;
                     dynamic.binary_scanner = None;
                     dynamic_type_entry(parsed, None, &mut dynamic.names, &state.column)?

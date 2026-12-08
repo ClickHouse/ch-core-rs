@@ -33,8 +33,9 @@ use crate::schema::{
 /// Whitespace between tokens is insignificant, as it is for the server, so the
 /// multi-line form that `DESCRIBE TABLE` and `system.columns` print by default
 /// (`print_pretty_type_names = 1`) parses to the same type as the canonical
-/// form. A Variant with bare `from` or `values` fields is unsupported if
-/// quoting those fields changes the alternative order.
+/// form. A Variant with bare field names that need quoting, such as `from`,
+/// `values` or `select`, is unsupported if quoting them changes the
+/// alternative order.
 pub fn parse_ch_type(type_name: &str) -> Option<ChType> {
     parse_ch_type_depth(
         &normalize_type_whitespace(type_name),
@@ -54,7 +55,7 @@ pub(crate) fn parse_native_type(type_name: &str) -> Option<ChType> {
 
 #[derive(Clone, Copy)]
 enum TypeParseMode<'a> {
-    // Track bare legacy keywords within the current Variant.
+    // Track bare field names that need quoting within the current Variant.
     Logical(Option<&'a Cell<bool>>),
     Wire,
 }
@@ -876,12 +877,12 @@ fn normalize_named_variant_alternatives<'a, T: Borrow<ChType>>(
         }
         let canonical_name = ty.to_string();
         check_order |= wire_name.is_some_and(|name| name != canonical_name);
-        if canonical
-            .insert(canonical_name, (wire_name, alternative))
-            .is_some()
-            && reject_duplicates
+        if let Some((previous_wire_name, _)) =
+            canonical.insert(canonical_name, (wire_name, alternative))
         {
-            return None;
+            if reject_duplicates || previous_wire_name != wire_name {
+                return None;
+            }
         }
     }
     if !(1..=u8::MAX as usize).contains(&canonical.len()) {
@@ -1486,7 +1487,7 @@ fn parse_tuple_element(
             }
             let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
             if let TypeParseMode::Logical(Some(legacy_keyword)) = mode {
-                if first.eq_ignore_ascii_case("from") || first.eq_ignore_ascii_case("values") {
+                if !crate::schema::is_bare_identifier(first) {
                     legacy_keyword.set(true);
                 }
             }
@@ -1725,6 +1726,10 @@ mod tuple_field_name_tests {
                 "Variant(Array(Tuple(a UInt8)), Array(Tuple(from UInt8)))",
                 "Variant(Array(Tuple(a UInt8)), Array(Tuple(`from` UInt8)))",
             ),
+            (
+                "Variant(Tuple(a String), Tuple(select UInt8))",
+                "Variant(Tuple(a String), Tuple(`select` UInt8))",
+            ),
         ] {
             assert_eq!(parse_ch_type(bare), None, "{bare}");
             assert!(parse_ch_type(quoted).is_some(), "{quoted}");
@@ -1732,6 +1737,21 @@ mod tuple_field_name_tests {
 
         assert_eq!(
             parse_ch_type("Variant(UInt8, Tuple(values UInt8))"),
+            Some(ChType::Variant(vec![
+                ChType::Tuple(vec![(Some("values".into()), ChType::UInt8)]),
+                ChType::UInt8,
+            ])),
+        );
+    }
+
+    #[test]
+    fn legacy_variant_duplicates_check_every_spelling() {
+        assert_eq!(
+            parse_ch_type("Variant(Tuple(a UInt8), Tuple(values UInt8), Tuple(`values` UInt8))"),
+            None,
+        );
+        assert_eq!(
+            parse_ch_type("Variant(Tuple(values UInt8), Tuple(values UInt8), UInt8)"),
             Some(ChType::Variant(vec![
                 ChType::Tuple(vec![(Some("values".into()), ChType::UInt8)]),
                 ChType::UInt8,

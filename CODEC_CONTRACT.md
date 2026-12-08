@@ -2357,8 +2357,8 @@ NULL.
 Native decode returns `UnsupportedType` if sorting textual alternatives by
 their wire names or taking binary alternatives in descriptor order disagrees
 with `Display` order. The declaration parser also rejects a Variant if it
-contains a bare Tuple or Nested field named `from` or `values` in any case and
-the alternative sort orders differ.
+contains a bare Tuple or Nested field name that needs quoting, such as `from`,
+`values` or `select`, and the alternative sort orders differ.
 
 **Wire payload:** direct `FORMAT Native` always uses BASIC Variant
 serialization at the pinned server tag. For a block with rows, the complete
