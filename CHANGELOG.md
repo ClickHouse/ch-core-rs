@@ -7,6 +7,8 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+## v0.3.2
+
 - Accept unquoted keyword field names in `Tuple` and `Nested` type strings
   from older ClickHouse servers. Native decode returns `UnsupportedType` when
   these names change Variant or Dynamic V1/V2 discriminator order. The type
