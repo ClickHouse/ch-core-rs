@@ -354,7 +354,12 @@ success without waiting for `InsertSchema` or calling `finish_insert`.
 Call `insert(Query::new("INSERT INTO t VALUES"))` on a drained, `Ready`
 connection. This queues the Query and the empty Data block that ends external
 input. You can call `insert_data` in `AwaitingInsertSchema` to queue data
-behind that marker and save a round trip. Take and flush the output, then feed
+behind that marker and save a round trip. Send early data only for a statement
+known to take client blocks. A statement without an upload, such as
+`INSERT ... SELECT`, can be cancelled by it: at v26.8.1.2041-lts
+`TCPHandler::receivePacketsExpectCancel` reads the early Data while the
+statement runs and closes the connection without an Exception or EndOfStream,
+so `finish()` returns `UnexpectedEof`. Take and flush the output, then feed
 server bytes and drain events until `Event::InsertSchema`, EndOfStream, or
 Exception arrives. The schema payload is one zero-row Native block with
 column headers, decoded at `effective_revision()`

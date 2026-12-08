@@ -605,7 +605,10 @@ pub enum FailureKind {
     ServerException,
     /// The INSERT succeeded without a schema after early data was queued.
     /// The engine reports [`Event::EndOfStream`]. If the early data was sent,
-    /// the server reads it as stray Data and closes the connection.
+    /// the server reads it as stray Data and closes the connection. A
+    /// statement that runs longer than the server's cancel poll interval can
+    /// instead be cancelled by that Data and end in transport EOF, so send
+    /// early data only for a statement known to take client blocks.
     InsertEndedBeforeSchema,
     /// Malformed, unexpected, oversized, or truncated input.
     Protocol,
