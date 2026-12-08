@@ -7,6 +7,9 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- `ch-tcp-proto`: `finish_insert` can queue the INSERT terminator before
+  `InsertSchema` after at least one upload block.
+
 ## v0.3.2
 
 - Accept unquoted keyword field names in `Tuple` and `Nested` type strings

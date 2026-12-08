@@ -146,8 +146,8 @@ Where a binding can safely construct it, an SQL `SETTINGS` clause avoids the
 wire-settings flag and this conservative false positive.
 
 For a client-fed INSERT, such as `INSERT INTO t VALUES` without inline rows,
-call `Connection::insert(Query)`, flush its output, and wait for
-`Event::InsertSchema`, EndOfStream, or Exception. Fully specified inline
+call `Connection::insert(Query)`. This queues the Query and the empty Data
+marker that ends external input. Fully specified inline
 VALUES, INSERT SELECT, and inline async INSERTs complete without requesting
 client blocks. They can use `query` or `insert`; an EndOfStream before
 InsertSchema means success with no upload. Do not use `query` for a client-fed
@@ -156,23 +156,37 @@ INSERT. At default settings it fails on the leading TableColumns packet with
 `input_format_defaults_for_omitted_fields=0` suppresses that packet, it has no
 upload API and both driver and server can wait indefinitely.
 
-When InsertSchema arrives, decode that zero-row Native block at
-`effective_revision()` to obtain the expected columns. Encode each client
-batch with `EncodeOptions::protocol_revision` set to that same revision, then
-pass one encoded block at a time to `insert_data`. Flush queued output between
-blocks. `finish_insert` queues the upload end marker; continue reading through
-EndOfStream or Exception. `finish` marks transport EOF and does not finish an
-upload. After consuming the schema event, upload calls can continue through
-partial or queued Log/ProfileEvents packets. Match column names and types to
-the schema, since the server can reorder columns, fill omitted columns, drop
-unknown columns, and coerce mismatched types. TableColumns metadata preserves
-raw bytes, including non-UTF-8 literals. Its retention cap can truncate the
-metadata without failing the upload. An Exception after the schema fails the
-connection, including after `finish_insert`. Before the schema, the ordinary
-query Exception reuse rules apply once the initial request has been taken
-and flushed. All transferred output must reach the socket in order before
-a later Query. The engine stays
-sans-I/O throughout.
+To use the server schema for encoding, flush the initial output and wait for
+`Event::InsertSchema`, EndOfStream, or Exception. Decode the zero-row block at
+`effective_revision()` to obtain the expected columns. Match column names and
+types to the schema. The server can reorder columns, fill omitted columns, drop
+unknown columns, and coerce mismatched types. Encode each client batch with
+`EncodeOptions::protocol_revision` set to `effective_revision()` and pass one
+encoded block at a time to `insert_data`. Flush queued output between blocks
+to bound upload memory.
+
+For a statement known to take client blocks, the driver may queue the whole
+upload before `InsertSchema`. After at least one early block, `finish_insert`
+can also queue the terminator before the schema. The state stays
+`AwaitingInsertSchema` until the schema arrives, then moves to `FinishingInsert`
+if the terminator is queued or `Inserting` if the upload is still open. Once
+the driver sends the terminator, schema validation can no longer stop the
+insert. Wait for the schema before calling `finish_insert` if validation must
+happen first.
+
+Flush the terminator and continue reading through EndOfStream or Exception.
+`finish` marks transport EOF. Upload calls can continue through partial or
+queued Log and ProfileEvents packets. Drain other packets before continuing
+the upload, including `InsertSchema` and TableColumns. TableColumns metadata
+preserves raw bytes, including non-UTF-8 literals. Its retention cap can
+truncate the metadata without failing the upload.
+
+An Exception after the schema fails the connection, including after
+`finish_insert`. Once early data is queued, an Exception or EndOfStream before
+the schema retires the connection. EndOfStream still reports a successful
+statement. Without early data, pre-schema Exceptions follow the ordinary query
+reuse rules once the initial request has been taken and flushed. Flush all
+transferred output in order before reusing the connection.
 
 Each `Event::Data` payload is exactly one complete Native block at the
 connection's `effective_revision()`, and the payloads concatenate into one
