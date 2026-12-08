@@ -27,8 +27,8 @@ use crate::native::protocol::{
 };
 use crate::native::type_binary::{read_binary_type, BinaryTypeError, BinaryTypeScanner};
 use crate::native::type_parser::{
-    is_low_cardinality_inner, is_valid_variant_alternative, resolves_to_nothing,
-    unsupported_header_type_name,
+    is_low_cardinality_inner, is_valid_variant_alternative, normalize_type_whitespace,
+    parse_native_type, resolves_to_nothing, unsupported_header_type_name,
 };
 pub use crate::native::type_parser::{low_cardinality_dict_value_type, parse_ch_type};
 
@@ -335,6 +335,13 @@ enum DynamicWireKind {
 struct DynamicState {
     kind: DynamicWireKind,
     children: Vec<DynamicStateChild>,
+}
+
+#[derive(Debug)]
+struct DynamicTypeEntry {
+    canonical_name: String,
+    wire_name: Option<String>,
+    child: DynamicStateChild,
 }
 
 /// The wire shape a JSON column's structure prefix selected for this block
@@ -1028,37 +1035,22 @@ fn read_dynamic_state(
     let mut typed = Vec::with_capacity(reader.capacity_for(count, 1));
     let mut names = std::collections::BTreeSet::new();
     for _ in 0..count {
-        let ch_type = read_dynamic_type_entry(reader, options, column)?;
-        let canonical = ch_type.to_string();
-        if resolves_to_nothing(&ch_type) || !is_valid_variant_alternative(&ch_type) {
-            return Err(invalid_dynamic(
-                column,
-                format!("runtime type {canonical} is not legal in Dynamic"),
-            ));
-        }
-        if let Some(unsupported) = unsupported_header_type_name(&ch_type) {
-            return Err(DecodeError::UnsupportedType {
-                column: column.to_string(),
-                type_name: unsupported,
-            });
-        }
-        if !names.insert(canonical.clone()) {
-            return Err(invalid_dynamic(
-                column,
-                format!("duplicate canonical runtime type {canonical}"),
-            ));
-        }
-        typed.push((canonical, ch_type));
+        let entry = if options.types_in_binary_format {
+            let ty = read_binary_type(reader).map_err(|error| match error {
+                BinaryTypeError::Io(error) => DecodeError::Io(error),
+                BinaryTypeError::Invalid(reason) | BinaryTypeError::Unsupported(reason) => {
+                    invalid_dynamic(column, reason)
+                }
+            })?;
+            dynamic_type_entry(ty, None, &mut names, column)?
+        } else {
+            let name = reader.read_varint_string()?;
+            read_dynamic_text_type(&name, kind, &mut names, column)?
+        };
+        typed.push(entry);
     }
 
     let children = if kind == DynamicWireKind::Variant {
-        let mut global = typed
-            .into_iter()
-            .map(|(name, ch_type)| (name, DynamicStateChild::Typed(ch_type)))
-            .collect::<Vec<_>>();
-        global.push(("SharedVariant".to_string(), DynamicStateChild::Shared));
-        global.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-
         let mode = reader.read_u64_le()?;
         if mode != 0 {
             return Err(invalid_dynamic(
@@ -1066,36 +1058,96 @@ fn read_dynamic_state(
                 format!("Variant discriminator mode {mode} is not BASIC mode 0"),
             ));
         }
-        global.into_iter().map(|(_, child)| child).collect()
+        dynamic_variant_children(typed, options.types_in_binary_format, max_types, column)?
     } else {
-        typed
-            .into_iter()
-            .map(|(_, ch_type)| DynamicStateChild::Typed(ch_type))
-            .collect()
+        typed.into_iter().map(|entry| entry.child).collect()
     };
 
     Ok(DynamicState { kind, children })
 }
 
-fn read_dynamic_type_entry(
-    reader: &mut ByteReader,
-    options: &DecodeSettings,
+fn read_dynamic_text_type(
+    name: &str,
+    kind: DynamicWireKind,
+    names: &mut std::collections::BTreeSet<String>,
     column: &str,
-) -> Result<ChType, DecodeError> {
-    if options.types_in_binary_format {
-        return read_binary_type(reader).map_err(|error| match error {
-            BinaryTypeError::Io(error) => DecodeError::Io(error),
-            BinaryTypeError::Invalid(reason) | BinaryTypeError::Unsupported(reason) => {
-                invalid_dynamic(column, reason)
-            }
+) -> Result<DynamicTypeEntry, DecodeError> {
+    let ty = parse_native_type(name).ok_or_else(|| DecodeError::UnsupportedType {
+        column: column.to_string(),
+        type_name: name.to_string(),
+    })?;
+    let wire_name = (kind == DynamicWireKind::Variant).then_some(name);
+    dynamic_type_entry(ty, wire_name, names, column)
+}
+
+fn dynamic_type_entry(
+    ch_type: ChType,
+    wire_name: Option<&str>,
+    names: &mut std::collections::BTreeSet<String>,
+    column: &str,
+) -> Result<DynamicTypeEntry, DecodeError> {
+    let canonical_name = ch_type.to_string();
+    if resolves_to_nothing(&ch_type) || !is_valid_variant_alternative(&ch_type) {
+        return Err(invalid_dynamic(
+            column,
+            format!("runtime type {canonical_name} is not legal in Dynamic"),
+        ));
+    }
+    if let Some(unsupported) = unsupported_header_type_name(&ch_type) {
+        return Err(DecodeError::UnsupportedType {
+            column: column.to_string(),
+            type_name: unsupported,
         });
     }
-
-    let type_name = reader.read_varint_string()?;
-    parse_ch_type(&type_name).ok_or_else(|| DecodeError::UnsupportedType {
-        column: column.to_string(),
-        type_name,
+    if !names.insert(canonical_name.clone()) {
+        return Err(invalid_dynamic(
+            column,
+            format!("duplicate canonical runtime type {canonical_name}"),
+        ));
+    }
+    let wire_name = wire_name
+        .filter(|name| *name != canonical_name)
+        .map(|name| normalize_type_whitespace(name).into_owned());
+    Ok(DynamicTypeEntry {
+        canonical_name,
+        wire_name,
+        child: DynamicStateChild::Typed(ch_type),
     })
+}
+
+fn dynamic_variant_children(
+    mut entries: Vec<DynamicTypeEntry>,
+    binary_types: bool,
+    max_types: u8,
+    column: &str,
+) -> Result<Vec<DynamicStateChild>, DecodeError> {
+    let unsupported = || DecodeError::UnsupportedType {
+        column: column.to_string(),
+        type_name: ChType::Dynamic { max_types }.to_string(),
+    };
+    // Binary tables list typed children in wire discriminator order.
+    if binary_types
+        && entries
+            .windows(2)
+            .any(|pair| pair[0].canonical_name > pair[1].canonical_name)
+    {
+        return Err(unsupported());
+    }
+    entries.push(DynamicTypeEntry {
+        canonical_name: "SharedVariant".to_string(),
+        wire_name: None,
+        child: DynamicStateChild::Shared,
+    });
+    entries.sort_unstable_by(|left, right| left.canonical_name.cmp(&right.canonical_name));
+    let mut previous = None;
+    for entry in &entries {
+        let name = entry.wire_name.as_deref().unwrap_or(&entry.canonical_name);
+        if previous.is_some_and(|prev| prev >= name) {
+            return Err(unsupported());
+        }
+        previous = Some(name);
+    }
+    Ok(entries.into_iter().map(|entry| entry.child).collect())
 }
 
 /// Shared reason for a traversal that ran past the retained preorder states.
@@ -3248,7 +3300,7 @@ fn read_column_header(
         })?
     } else {
         let type_name = reader.read_varint_string()?;
-        parse_ch_type(&type_name).ok_or_else(|| DecodeError::UnsupportedType {
+        parse_native_type(&type_name).ok_or_else(|| DecodeError::UnsupportedType {
             column: col_name.clone(),
             type_name,
         })?
@@ -3360,13 +3412,12 @@ fn scan_column_header_state(
                 state.offset = reader.position();
                 return Err(need_more_bytes());
             };
-            state.ch_type =
-                Some(
-                    parse_ch_type(&type_name).ok_or_else(|| DecodeError::UnsupportedType {
-                        column: name.to_string(),
-                        type_name,
-                    })?,
-                );
+            state.ch_type = Some(parse_native_type(&type_name).ok_or_else(|| {
+                DecodeError::UnsupportedType {
+                    column: name.to_string(),
+                    type_name,
+                }
+            })?);
         }
         state.offset = reader.position();
     }
@@ -3868,7 +3919,7 @@ struct DynamicPrefixTask {
     legacy: Option<PartialVarint>,
     count: Option<usize>,
     count_varint: PartialVarint,
-    typed: Vec<(String, ChType)>,
+    typed: Vec<DynamicTypeEntry>,
     names: std::collections::BTreeSet<String>,
     entry_length: PartialVarint,
     entry_len: Option<usize>,
@@ -4528,8 +4579,13 @@ fn scan_prefix_task(
                 dynamic.count = Some(count);
             }
             let count = dynamic.count.unwrap_or(0);
+            let kind = if dynamic.version == Some(3) {
+                DynamicWireKind::Flattened
+            } else {
+                DynamicWireKind::Variant
+            };
             while dynamic.typed.len() < count {
-                let ch_type = if state.settings.types_in_binary_format {
+                let entry = if state.settings.types_in_binary_format {
                     let start = *dynamic.binary_start.get_or_insert(reader.position());
                     let scanner = dynamic
                         .binary_scanner
@@ -4553,7 +4609,7 @@ fn scan_prefix_task(
                     let parsed = parse_complete_binary_type(bytes, &state.column)?;
                     dynamic.binary_start = None;
                     dynamic.binary_scanner = None;
-                    parsed
+                    dynamic_type_entry(parsed, None, &mut dynamic.names, &state.column)?
                 } else {
                     if dynamic.entry_len.is_none() {
                         let Some(len) = read_partial_varint(reader, &mut dynamic.entry_length)?
@@ -4571,41 +4627,14 @@ fn scan_prefix_task(
                     let bytes = reader.read_slice(len)?;
                     let type_name = std::str::from_utf8(bytes)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    let parsed =
-                        parse_ch_type(type_name).ok_or_else(|| DecodeError::UnsupportedType {
-                            column: state.column.clone(),
-                            type_name: type_name.to_string(),
-                        })?;
+                    let entry =
+                        read_dynamic_text_type(type_name, kind, &mut dynamic.names, &state.column)?;
                     dynamic.entry_len = None;
                     dynamic.entry_length = PartialVarint::default();
-                    parsed
+                    entry
                 };
-                let canonical = ch_type.to_string();
-                if resolves_to_nothing(&ch_type) || !is_valid_variant_alternative(&ch_type) {
-                    return Err(invalid_dynamic(
-                        &state.column,
-                        format!("runtime type {canonical} is not legal in Dynamic"),
-                    ));
-                }
-                if let Some(unsupported) = unsupported_header_type_name(&ch_type) {
-                    return Err(DecodeError::UnsupportedType {
-                        column: state.column.clone(),
-                        type_name: unsupported,
-                    });
-                }
-                if !dynamic.names.insert(canonical.clone()) {
-                    return Err(invalid_dynamic(
-                        &state.column,
-                        format!("duplicate canonical runtime type {canonical}"),
-                    ));
-                }
-                dynamic.typed.push((canonical, ch_type));
+                dynamic.typed.push(entry);
             }
-            let kind = if dynamic.version == Some(3) {
-                DynamicWireKind::Flattened
-            } else {
-                DynamicWireKind::Variant
-            };
             let children = if kind == DynamicWireKind::Variant {
                 if reader.remaining() < 8 {
                     state.prefix_tasks.push(PrefixScanTask::Dynamic(dynamic));
@@ -4618,23 +4647,14 @@ fn scan_prefix_task(
                         format!("Variant discriminator mode {mode} is not BASIC mode 0"),
                     ));
                 }
-                let mut global: Vec<_> = dynamic
-                    .typed
-                    .into_iter()
-                    .map(|(name, ty)| (name, DynamicStateChild::Typed(ty)))
-                    .collect();
-                global.push(("SharedVariant".to_string(), DynamicStateChild::Shared));
-                global.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                global
-                    .into_iter()
-                    .map(|(_, child)| child)
-                    .collect::<Vec<_>>()
+                dynamic_variant_children(
+                    dynamic.typed,
+                    state.settings.types_in_binary_format,
+                    dynamic.max_types,
+                    &state.column,
+                )?
             } else {
-                dynamic
-                    .typed
-                    .into_iter()
-                    .map(|(_, ty)| DynamicStateChild::Typed(ty))
-                    .collect()
+                dynamic.typed.into_iter().map(|entry| entry.child).collect()
             };
             for child in children.iter().rev() {
                 if let DynamicStateChild::Typed(ch_type) = child {

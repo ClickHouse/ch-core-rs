@@ -1662,19 +1662,17 @@ would read back as the NULL keyword), and not one of the case-insensitive
 keywords `distinct`/`all`/`table`/`select`/`from`/`values`; otherwise it is
 backtick-quoted, with a backtick inside escaping as `` \` `` and a backslash
 as `\\` (`writeBackQuotedString` -> `writeAnyEscapedString<'`'>`, plus the
-two-char C0 letter escapes). The parser accepts a superset on read, mirroring
+two-char C0 letter escapes). The parser accepts bare ASCII keyword names and
+additional quoted escapes, mirroring
 the server's own reader (`Lexer.cpp`, `readBackQuotedStringWithSQLStyle`,
 `parseEscapeSequence`): the doubled `` `` `` backtick escape, `\xAA` hex
 bytes, `\N` (empty), the control escapes `\a \b \e \f \n \r \t \v \0`, and any
 other `\c` as the literal `c`. `Display` re-renders in the canonical server
 form, so `parse(display(x)) == x` always holds. Names can contain spaces and
-commas (they just force quoting). The server rejects empty names, the
-exact-lowercase reserved name `null`, duplicates, and mixed named/unnamed
-elements at creation (`checkTupleNames` and the type factory), so they never
-appear in an honest header; the DECODE parser accepts them as received rather
-than second-guessing, while ENCODE rejects them pre-write (see the encoding
-preconditions), since a rendered header carrying them is one the server cannot
-parse back.
+commas (they just force quoting). The codec rejects empty names, duplicates,
+mixed named/unnamed elements, and exact lowercase `null` during header
+validation. ClickHouse 26.3 allowed the name `null`. Newer servers reject it
+at creation.
 
 **Logical type:** `ChType::Tuple(Vec<(Option<String>, ChType)>)`.
 
@@ -2355,8 +2353,12 @@ such as `Array(Nullable(String))` remains valid. `Nullable(Variant(...))` and
 NULL.
 
 **Logical type:** `ChType::Variant(Vec<ChType>)`, with alternatives stored in
-the server's canonical order. The alternative index in this vector is the
-global ClickHouse discriminator.
+`Display` order. The alternative index is the global ClickHouse discriminator.
+Native decode returns `UnsupportedType` if sorting textual alternatives by
+their wire names or taking binary alternatives in descriptor order disagrees
+with `Display` order. The declaration parser also rejects a Variant if it
+contains a bare Tuple or Nested field named `from` or `values` in any case and
+the alternative sort orders differ.
 
 **Wire payload:** direct `FORMAT Native` always uses BASIC Variant
 serialization at the pinned server tag. For a block with rows, the complete
@@ -2475,6 +2477,8 @@ FLATTENED:
 The V1/V2 table contains direct typed children only. The physical Variant also
 has one implicit `SharedVariant` String child; direct types plus SharedVariant
 are globally sorted by canonical type name before discriminators are assigned.
+Native decode returns `UnsupportedType` when the text or binary V1/V2 type
+order differs from `Display` order.
 `255` is NULL. SharedVariant cells are String-framed opaque blobs containing one
 binary data-type descriptor followed by exactly one value's `serializeBinary`
 payload. The core keeps each blob opaque instead of introducing a per-row type

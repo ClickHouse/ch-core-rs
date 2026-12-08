@@ -13,7 +13,9 @@ pub(crate) use scan::BinaryTypeScanner;
 
 use crate::native::aggregate_function::aggregate_state_codec;
 use crate::native::protocol::MAX_TYPE_DEPTH;
-use crate::native::type_parser::{normalize_variant_alternatives, parse_ch_type};
+use crate::native::type_parser::{
+    normalize_variant_alternatives, parse_ch_type, resolves_to_nothing,
+};
 use crate::native::varint::{write_varint, ByteReader};
 use crate::schema::{
     ChType, IntervalKind, QBitElementType, JSON_MAX_DYNAMIC_PATHS, JSON_MAX_DYNAMIC_TYPES,
@@ -93,147 +95,152 @@ fn read_binary_type_inner(
     }
 
     let tag = reader.read_u8()?;
-    let ty =
-        match tag {
-            0x00 => ChType::Nothing,
-            0x01 => ChType::UInt8,
-            0x02 => ChType::UInt16,
-            0x03 => ChType::UInt32,
-            0x04 => ChType::UInt64,
-            0x05 => ChType::UInt128,
-            0x06 => ChType::UInt256,
-            0x07 => ChType::Int8,
-            0x08 => ChType::Int16,
-            0x09 => ChType::Int32,
-            0x0a => ChType::Int64,
-            0x0b => ChType::Int128,
-            0x0c => ChType::Int256,
-            0x0d => ChType::Float32,
-            0x0e => ChType::Float64,
-            0x0f => ChType::Date,
-            0x10 => ChType::Date32,
-            0x11 => ChType::DateTime { timezone: None },
-            0x12 => ChType::DateTime {
-                timezone: Some(reader.read_varint_string()?),
-            },
-            0x13 => ChType::DateTime64 {
-                precision: read_precision(reader, "DateTime64")?,
-                timezone: None,
-            },
-            0x14 => ChType::DateTime64 {
-                precision: read_precision(reader, "DateTime64")?,
-                timezone: Some(reader.read_varint_string()?),
-            },
-            0x15 => ChType::String,
-            0x16 => {
-                let width = usize_from_varint(reader.read_varint()?, "FixedString width")?;
-                if !(1..=0x00ff_ffff).contains(&width) {
-                    return Err(BinaryTypeError::Invalid(format!(
-                        "FixedString width {width} is outside 1..=16777215"
-                    )));
-                }
-                ChType::FixedString(width)
-            }
-            0x17 => ChType::Enum8 {
-                variants: read_enum8(reader)?,
-            },
-            0x18 => ChType::Enum16 {
-                variants: read_enum16(reader)?,
-            },
-            0x19..=0x1c => read_decimal(reader, tag)?,
-            0x1d => ChType::Uuid,
-            0x1e => ChType::Array(Box::new(read_binary_type_inner(
-                reader,
-                depth + 1,
-                complexity,
-            )?)),
-            0x1f => ChType::Tuple(read_tuple(reader, depth, complexity, false)?),
-            0x20 => ChType::Tuple(read_tuple(reader, depth, complexity, true)?),
-            0x21 => return Err(BinaryTypeError::Unsupported("Set".into())),
-            0x22 => ChType::Interval(read_interval(reader.read_u8()?)?),
-            0x23 => ChType::Nullable(Box::new(read_binary_type_inner(
-                reader,
-                depth + 1,
-                complexity,
-            )?)),
-            0x24 => return Err(BinaryTypeError::Unsupported("Function".into())),
-            0x25 => read_aggregate_function(reader, depth, complexity)?,
-            0x26 => ChType::LowCardinality(Box::new(read_binary_type_inner(
-                reader,
-                depth + 1,
-                complexity,
-            )?)),
-            0x27 => ChType::Map(
-                Box::new(read_binary_type_inner(reader, depth + 1, complexity)?),
-                Box::new(read_binary_type_inner(reader, depth + 1, complexity)?),
-            ),
-            0x28 => ChType::Ipv4,
-            0x29 => ChType::Ipv6,
-            0x2a => {
-                let count = read_count(reader, "Variant alternatives")?;
-                ensure_type_budget(count, *complexity, "Variant alternatives")?;
-                let mut alternatives = Vec::with_capacity(reader.capacity_for(count, 1));
-                for _ in 0..count {
-                    alternatives.push(read_binary_type_inner(reader, depth + 1, complexity)?);
-                }
-                ChType::Variant(normalize_variant_alternatives(alternatives).ok_or_else(|| {
-                    BinaryTypeError::Invalid("invalid Variant alternatives".into())
-                })?)
-            }
-            0x2b => {
-                let max_types = reader.read_u8()?;
-                if max_types > 254 {
-                    return Err(BinaryTypeError::Invalid(format!(
-                        "Dynamic max_types {max_types} exceeds 254"
-                    )));
-                }
-                ChType::Dynamic { max_types }
-            }
-            0x2c => {
-                let name = reader.read_varint_string()?;
-                // ClickHouse's generic Custom decoder hands the name to a fresh
-                // DataTypeFactory text parse; it does not propagate the outer
-                // binary descriptor depth. Match that boundary here. The public
-                // `read_binary_type` still renders and reparses the complete
-                // constructed type afterward, applying this crate's aggregate
-                // MAX_TYPE_DEPTH safety cap before any body traversal.
-                parse_ch_type(&name).ok_or(BinaryTypeError::Unsupported(name))?
-            }
-            0x2d => ChType::Bool,
-            0x2e => read_simple_aggregate_function(reader, depth, complexity)?,
-            0x2f => ChType::Nested(read_nested(reader, depth, complexity)?),
-            0x30 => read_json(reader, depth, complexity)?,
-            0x31 => ChType::BFloat16,
-            0x32 => ChType::Time,
-            0x33 | 0x35 => {
+    let ty = match tag {
+        0x00 => ChType::Nothing,
+        0x01 => ChType::UInt8,
+        0x02 => ChType::UInt16,
+        0x03 => ChType::UInt32,
+        0x04 => ChType::UInt64,
+        0x05 => ChType::UInt128,
+        0x06 => ChType::UInt256,
+        0x07 => ChType::Int8,
+        0x08 => ChType::Int16,
+        0x09 => ChType::Int32,
+        0x0a => ChType::Int64,
+        0x0b => ChType::Int128,
+        0x0c => ChType::Int256,
+        0x0d => ChType::Float32,
+        0x0e => ChType::Float64,
+        0x0f => ChType::Date,
+        0x10 => ChType::Date32,
+        0x11 => ChType::DateTime { timezone: None },
+        0x12 => ChType::DateTime {
+            timezone: Some(reader.read_varint_string()?),
+        },
+        0x13 => ChType::DateTime64 {
+            precision: read_precision(reader, "DateTime64")?,
+            timezone: None,
+        },
+        0x14 => ChType::DateTime64 {
+            precision: read_precision(reader, "DateTime64")?,
+            timezone: Some(reader.read_varint_string()?),
+        },
+        0x15 => ChType::String,
+        0x16 => {
+            let width = usize_from_varint(reader.read_varint()?, "FixedString width")?;
+            if !(1..=0x00ff_ffff).contains(&width) {
                 return Err(BinaryTypeError::Invalid(format!(
-                    "reserved removed type tag 0x{tag:02x}"
-                )))
+                    "FixedString width {width} is outside 1..=16777215"
+                )));
             }
-            0x34 => ChType::Time64 {
-                precision: read_precision(reader, "Time64")?,
-            },
-            0x36 => {
-                // T is a scalar parameter, not a structural child: textual
-                // parsing and encode depth validation both treat QBit as a
-                // leaf. Read exactly one legal scalar descriptor here so a
-                // QBit at MAX_TYPE_DEPTH remains valid without allowing a
-                // hostile chain of nested QBit descriptors to evade the depth
-                // cap. The child still consumes one complexity-budget node.
-                let element_type = read_qbit_element_type(reader, complexity)?;
-                let dimension = usize_from_varint(reader.read_varint()?, "QBit dimension")?;
-                if !(1..=QBIT_MAX_DIMENSION).contains(&dimension) {
-                    return Err(BinaryTypeError::Invalid(format!(
-                        "QBit dimension {dimension} is outside 1..={QBIT_MAX_DIMENSION}"
-                    )));
-                }
-                ChType::QBit {
-                    element_type,
-                    dimension,
-                }
+            ChType::FixedString(width)
+        }
+        0x17 => ChType::Enum8 {
+            variants: read_enum8(reader)?,
+        },
+        0x18 => ChType::Enum16 {
+            variants: read_enum16(reader)?,
+        },
+        0x19..=0x1c => read_decimal(reader, tag)?,
+        0x1d => ChType::Uuid,
+        0x1e => ChType::Array(Box::new(read_binary_type_inner(
+            reader,
+            depth + 1,
+            complexity,
+        )?)),
+        0x1f => ChType::Tuple(read_tuple(reader, depth, complexity, false)?),
+        0x20 => ChType::Tuple(read_tuple(reader, depth, complexity, true)?),
+        0x21 => return Err(BinaryTypeError::Unsupported("Set".into())),
+        0x22 => ChType::Interval(read_interval(reader.read_u8()?)?),
+        0x23 => ChType::Nullable(Box::new(read_binary_type_inner(
+            reader,
+            depth + 1,
+            complexity,
+        )?)),
+        0x24 => return Err(BinaryTypeError::Unsupported("Function".into())),
+        0x25 => read_aggregate_function(reader, depth, complexity)?,
+        0x26 => ChType::LowCardinality(Box::new(read_binary_type_inner(
+            reader,
+            depth + 1,
+            complexity,
+        )?)),
+        0x27 => ChType::Map(
+            Box::new(read_binary_type_inner(reader, depth + 1, complexity)?),
+            Box::new(read_binary_type_inner(reader, depth + 1, complexity)?),
+        ),
+        0x28 => ChType::Ipv4,
+        0x29 => ChType::Ipv6,
+        0x2a => {
+            let count = read_count(reader, "Variant alternatives")?;
+            ensure_type_budget(count, *complexity, "Variant alternatives")?;
+            let mut alternatives = Vec::with_capacity(reader.capacity_for(count, 1));
+            for _ in 0..count {
+                alternatives.push(read_binary_type_inner(reader, depth + 1, complexity)?);
             }
-            _ => return Err(BinaryTypeError::Invalid(format!("unknown tag 0x{tag:02x}"))),
-        };
+            alternatives.retain(|ty| !resolves_to_nothing(ty));
+            let normalized = normalize_variant_alternatives(&alternatives)
+                .ok_or_else(|| BinaryTypeError::Invalid("invalid Variant alternatives".into()))?;
+            if normalized.into_iter().ne(&alternatives) {
+                return Err(BinaryTypeError::Unsupported(
+                    ChType::Variant(alternatives).to_string(),
+                ));
+            }
+            ChType::Variant(alternatives)
+        }
+        0x2b => {
+            let max_types = reader.read_u8()?;
+            if max_types > 254 {
+                return Err(BinaryTypeError::Invalid(format!(
+                    "Dynamic max_types {max_types} exceeds 254"
+                )));
+            }
+            ChType::Dynamic { max_types }
+        }
+        0x2c => {
+            let name = reader.read_varint_string()?;
+            // ClickHouse's generic Custom decoder hands the name to a fresh
+            // DataTypeFactory text parse; it does not propagate the outer
+            // binary descriptor depth. Match that boundary here. The public
+            // `read_binary_type` still renders and reparses the complete
+            // constructed type afterward, applying this crate's aggregate
+            // MAX_TYPE_DEPTH safety cap before any body traversal.
+            parse_ch_type(&name).ok_or(BinaryTypeError::Unsupported(name))?
+        }
+        0x2d => ChType::Bool,
+        0x2e => read_simple_aggregate_function(reader, depth, complexity)?,
+        0x2f => ChType::Nested(read_nested(reader, depth, complexity)?),
+        0x30 => read_json(reader, depth, complexity)?,
+        0x31 => ChType::BFloat16,
+        0x32 => ChType::Time,
+        0x33 | 0x35 => {
+            return Err(BinaryTypeError::Invalid(format!(
+                "reserved removed type tag 0x{tag:02x}"
+            )))
+        }
+        0x34 => ChType::Time64 {
+            precision: read_precision(reader, "Time64")?,
+        },
+        0x36 => {
+            // T is a scalar parameter, not a structural child: textual
+            // parsing and encode depth validation both treat QBit as a
+            // leaf. Read exactly one legal scalar descriptor here so a
+            // QBit at MAX_TYPE_DEPTH remains valid without allowing a
+            // hostile chain of nested QBit descriptors to evade the depth
+            // cap. The child still consumes one complexity-budget node.
+            let element_type = read_qbit_element_type(reader, complexity)?;
+            let dimension = usize_from_varint(reader.read_varint()?, "QBit dimension")?;
+            if !(1..=QBIT_MAX_DIMENSION).contains(&dimension) {
+                return Err(BinaryTypeError::Invalid(format!(
+                    "QBit dimension {dimension} is outside 1..={QBIT_MAX_DIMENSION}"
+                )));
+            }
+            ChType::QBit {
+                element_type,
+                dimension,
+            }
+        }
+        _ => return Err(BinaryTypeError::Invalid(format!("unknown tag 0x{tag:02x}"))),
+    };
     Ok(ty)
 }
 
@@ -838,6 +845,36 @@ fn write_string(buf: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_rejects_binary_alternatives_out_of_canonical_order() {
+        let alternatives =
+            ["a", "values"].map(|name| ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]));
+        let mut bytes = vec![0x2a, 2];
+        for ty in &alternatives {
+            write_binary_type(&mut bytes, ty);
+        }
+        assert!(matches!(
+            read_binary_type(&mut ByteReader::new(&bytes)),
+            Err(BinaryTypeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            crate::native::binary_value::read_binary_type_prefix(&bytes),
+            Err(crate::native::binary_value::BinaryValueError::Unsupported(
+                _
+            ))
+        ));
+
+        let mut bytes = vec![0x2a, 3];
+        write_binary_type(&mut bytes, &ChType::Nothing);
+        for ty in alternatives.iter().rev() {
+            write_binary_type(&mut bytes, ty);
+        }
+        assert_eq!(
+            read_binary_type(&mut ByteReader::new(&bytes)).unwrap(),
+            ChType::Variant(alternatives.into_iter().rev().collect())
+        );
+    }
 
     #[test]
     fn roundtrips_supported_structural_descriptors() {
