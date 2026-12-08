@@ -36,6 +36,109 @@ fn flattened_prefix(types: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn dynamic_rejects_legacy_keyword_names_that_change_discriminators() {
+    let types = ["Tuple(a UInt8)", "Tuple(values UInt8)"];
+    for version in [1, 2] {
+        let mut prefix = direct_prefix(version, &types);
+        prefix.extend_from_slice(&[2, 13]);
+        let data = BlockBuilder::new()
+            .header(1, 1)
+            .column_header("v", "Dynamic")
+            .raw_bytes(&prefix)
+            .build();
+        let options = DecodeOptions::default();
+        assert!(matches!(
+            decode_all_bytes(&data, &options),
+            Err(DecodeError::UnsupportedType { .. })
+        ));
+        assert!(matches!(
+            crate::native::stream_decoder::BlockScanner::new(options).scan(&data),
+            Err(DecodeError::UnsupportedType { .. })
+        ));
+    }
+
+    let mut prefix = flattened_prefix(&types);
+    prefix.extend_from_slice(&[1, 13]);
+    let data = BlockBuilder::new()
+        .header(1, 1)
+        .column_header("v", "Dynamic")
+        .raw_bytes(&prefix)
+        .build();
+    let decoded = decode_all_bytes(&data, &DecodeOptions::default()).unwrap();
+    let dynamic = as_dynamic(decoded.chunks[0].column(0));
+    assert_eq!(dynamic.type_ids, [1]);
+    let DynamicChild::Typed { ch_type, values } = &dynamic.children[1] else {
+        panic!("expected a typed Dynamic child");
+    };
+    assert_eq!(ch_type.to_string(), "Tuple(`values` UInt8)");
+    let Column::Tuple(tuple) = values else {
+        panic!("expected a Tuple child");
+    };
+    let Column::UInt8(value) = &tuple.fields[0] else {
+        panic!("expected a UInt8 field");
+    };
+    assert_eq!(value.values, [13]);
+}
+
+#[test]
+fn dynamic_rejects_binary_table_out_of_canonical_order() {
+    let mut body = 2u64.to_le_bytes().to_vec();
+    write_varint(&mut body, 2);
+    for name in ["a", "values"] {
+        let ty = ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]);
+        crate::native::type_binary::write_binary_type(&mut body, &ty);
+    }
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&[2, 13]);
+    let data = BlockBuilder::new()
+        .header(1, 1)
+        .raw_bytes(&[1, b'v', 0x2b, 2])
+        .raw_bytes(&body)
+        .build();
+    let options = DecodeOptions::default();
+    assert!(matches!(
+        decode_all_bytes_binary_types(&data, &options),
+        Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == "Dynamic(max_types=2)"
+    ));
+    assert!(matches!(
+        crate::native::stream_decoder::BlockScanner::new_binary_types(options).scan(&data),
+        Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == "Dynamic(max_types=2)"
+    ));
+}
+
+#[test]
+fn dynamic_rejects_binary_entry_with_nested_variant_out_of_order() {
+    let mut body = 2u64.to_le_bytes().to_vec();
+    write_varint(&mut body, 1);
+    let alternatives = ["a", "values"]
+        .map(|name| ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]))
+        .to_vec();
+    let entry = ChType::Array(Box::new(ChType::Variant(alternatives)));
+    crate::native::type_binary::write_binary_type(&mut body, &entry);
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.push(0);
+    body.extend_from_slice(&0u64.to_le_bytes());
+    let data = BlockBuilder::new()
+        .header(1, 1)
+        .raw_bytes(&[1, b'v', 0x2b, 2])
+        .raw_bytes(&body)
+        .build();
+    let options = DecodeOptions::default();
+    let expected = "Dynamic(max_types=2)";
+    let decoded = decode_all_bytes_binary_types(&data, &options);
+    assert!(
+        matches!(&decoded, Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == expected),
+        "{decoded:?}"
+    );
+    let scanned =
+        crate::native::stream_decoder::BlockScanner::new_binary_types(options).scan(&data);
+    assert!(
+        matches!(&scanned, Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == expected),
+        "{scanned:?}"
+    );
+}
+
+#[test]
 fn parse_dynamic_parameters_and_reject_illegal_wrappers() {
     assert_eq!(
         parse_ch_type("Dynamic"),

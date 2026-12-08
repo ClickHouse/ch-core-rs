@@ -769,6 +769,16 @@ fn write_tuple(
     write!(f, ")")
 }
 
+/// Whether `name` is an ASCII identifier.
+pub(crate) fn is_ascii_identifier(name: &str) -> bool {
+    match name.as_bytes().split_first() {
+        Some((first, rest)) if first.is_ascii_alphabetic() || *first == b'_' => {
+            rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        }
+        _ => false,
+    }
+}
+
 /// Whether `name` renders unquoted in a type string, matching the server's
 /// `backQuoteIfNeed` (`src/Common/quoteString.cpp` ->
 /// `writeProbablyBackQuotedString` -> `isValidIdentifier`, confirmed at
@@ -777,23 +787,13 @@ fn write_tuple(
 /// ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`), not any-case `null` (which
 /// `isValidIdentifier` excludes before the keyword list, since a bare NULL
 /// would read back as the NULL keyword), and not one of the case-insensitive
-/// keywords the server always quotes. Shared with the tuple-element parser in
-/// `native::decode` so parse and render agree on which names need backticks.
+/// keywords the server always quotes.
 pub(crate) fn is_bare_identifier(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let valid_shape = match bytes.first() {
-        Some(b) if b.is_ascii_alphabetic() || *b == b'_' => bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_'),
-        _ => false,
-    };
-    if !valid_shape {
-        return false;
-    }
     // Any-case "null" is excluded by isValidIdentifier itself; the keyword set
     // below is what writeProbablyBackQuotedString additionally quotes even
     // though the shape is a valid identifier (case-insensitive).
-    !name.eq_ignore_ascii_case("null")
+    is_ascii_identifier(name)
+        && !name.eq_ignore_ascii_case("null")
         && !name.eq_ignore_ascii_case("distinct")
         && !name.eq_ignore_ascii_case("all")
         && !name.eq_ignore_ascii_case("table")

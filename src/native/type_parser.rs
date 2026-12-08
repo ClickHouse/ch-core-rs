@@ -4,7 +4,8 @@
 //! No wire I/O lives here: the parser takes a `&str` and returns an
 //! `Option<ChType>`, so it is self-contained.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
+use std::cell::Cell;
 
 use crate::native::aggregate_function::aggregate_state_codec;
 use crate::native::protocol::MAX_TYPE_DEPTH;
@@ -26,16 +27,37 @@ use crate::schema::{
 /// container forms. Returns `None` for an unsupported or malformed name. The
 /// input is treated as untrusted wire data: parsing is depth-bounded (see
 /// `MAX_TYPE_DEPTH`) and never panics. Also used by the encoder to confirm a
-/// rendered type string round-trips (a header this parser rejects is one the
-/// server rejects too), and by bindings that map type names to columns without
-/// decoding a block.
+/// rendered type string round-trips, and by bindings that map type names to
+/// columns without decoding a block.
 ///
 /// Whitespace between tokens is insignificant, as it is for the server, so the
 /// multi-line form that `DESCRIBE TABLE` and `system.columns` print by default
 /// (`print_pretty_type_names = 1`) parses to the same type as the canonical
-/// form. See [`normalize_type_whitespace`].
+/// form. A Variant with bare field names that need quoting, such as `from`,
+/// `values` or `select`, is unsupported if quoting them changes the
+/// alternative order.
 pub fn parse_ch_type(type_name: &str) -> Option<ChType> {
-    parse_ch_type_depth(&normalize_type_whitespace(type_name), 0)
+    parse_ch_type_depth(
+        &normalize_type_whitespace(type_name),
+        0,
+        TypeParseMode::Logical(None),
+    )
+}
+
+/// Parse a Native header while checking Variant discriminator order.
+pub(crate) fn parse_native_type(type_name: &str) -> Option<ChType> {
+    parse_ch_type_depth(
+        &normalize_type_whitespace(type_name),
+        0,
+        TypeParseMode::Wire,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TypeParseMode<'a> {
+    // Track bare field names that need quoting within the current Variant.
+    Logical(Option<&'a Cell<bool>>),
+    Wire,
 }
 
 /// Rewrite insignificant whitespace in a type name to the canonical spacing
@@ -53,7 +75,7 @@ pub fn parse_ch_type(type_name: &str) -> Option<ChType> {
 /// no rewrite and is returned borrowed, so the decode path does not allocate.
 /// An unterminated quote is copied through as is and left for the parser to
 /// reject.
-fn normalize_type_whitespace(s: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_type_whitespace(s: &str) -> Cow<'_, str> {
     let bytes = s.as_bytes();
     // Allocated on the first byte that differs from the input.
     let mut out: Option<Vec<u8>> = None;
@@ -122,7 +144,7 @@ fn quoted_span_end(bytes: &[u8], start: usize) -> usize {
 /// [`MAX_TYPE_DEPTH`] so an unbounded hostile type string cannot overflow the
 /// stack. Each recursing arm (`Nullable`, `LowCardinality`, `Array`) calls this
 /// with `depth + 1`; the non-recursive leaf arms are depth independent.
-fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
+fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -> Option<ChType> {
     // Bound recursion before doing any work at this level. A rejected over-deep
     // type surfaces as `UnsupportedType`, exactly like any other unparseable
     // header.
@@ -148,7 +170,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
     // effect), so `Tuple` deliberately passes this guard.
     if let Some(inner) = type_name.strip_prefix("Nullable(") {
         if let Some(inner) = inner.strip_suffix(')') {
-            let inner_type = parse_ch_type_depth(inner, depth + 1)?;
+            let inner_type = parse_ch_type_depth(inner, depth + 1, mode)?;
             // `Nested` is an `Array` and the array-based geo kinds
             // (`Ring`/`LineString`/`Polygon`/`MultiLineString`/`MultiPolygon`/
             // `MultiPoint`) expand to `Array`, so `Nullable` over any of them is
@@ -170,7 +192,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
     // LowCardinality(Nullable(String)) yields LowCardinality(Nullable(String)).
     if let Some(inner) = type_name.strip_prefix("LowCardinality(") {
         if let Some(inner) = inner.strip_suffix(')') {
-            return parse_ch_type_depth(inner, depth + 1)
+            return parse_ch_type_depth(inner, depth + 1, mode)
                 .map(|t| ChType::LowCardinality(Box::new(t)));
         }
     }
@@ -182,18 +204,17 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
     // `Nullable` (rejected by the guard in the `Nullable(` arm above).
     if let Some(inner) = type_name.strip_prefix("Array(") {
         if let Some(inner) = inner.strip_suffix(')') {
-            let inner_type = parse_ch_type_depth(inner, depth + 1)?;
+            let inner_type = parse_ch_type_depth(inner, depth + 1, mode)?;
             return Some(ChType::Array(Box::new(inner_type)));
         }
     }
 
     // Variant(T1, ...). The server canonicalizes alternatives by their full
     // type name through a std::map, drops Nothing, and collapses duplicates
-    // before assigning global UInt8 discriminators. Mirror that normalization
-    // here so every parsed ChType is already in the exact order used by the
-    // wire body and Display emits the canonical header. The normalized list
-    // must contain 1..=255 alternatives because 255 is the reserved NULL
-    // discriminator. Direct Nullable, LowCardinality(Nullable), and Variant
+    // before assigning global UInt8 discriminators. Normalize to Display order
+    // and check for ordering changes in wire headers and legacy declarations.
+    // The normalized list must contain 1..=255 alternatives because 255 is
+    // the reserved NULL discriminator. Direct Nullable, LowCardinality(Nullable), and Variant
     // alternatives are rejected by `normalize_variant_alternatives`; nested
     // occurrences inside Array/Tuple/Map remain legal.
     if let Some(inner) = type_name.strip_prefix("Variant(") {
@@ -214,11 +235,32 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
             if parts.len() > u8::MAX as usize {
                 return None;
             }
+            let legacy_keyword = Cell::new(false);
+            let wire = matches!(mode, TypeParseMode::Wire);
+            let alternative_mode = if wire {
+                TypeParseMode::Wire
+            } else {
+                TypeParseMode::Logical(Some(&legacy_keyword))
+            };
             let mut alternatives = Vec::with_capacity(parts.len());
             for part in parts {
-                alternatives.push(parse_ch_type_depth(part.trim_matches(' '), depth + 1)?);
+                let name = part.trim_matches(' ');
+                alternatives.push((
+                    name,
+                    parse_ch_type_depth(name, depth + 1, alternative_mode)?,
+                ));
             }
-            return normalize_variant_alternatives(alternatives).map(ChType::Variant);
+            if let TypeParseMode::Logical(Some(outer)) = mode {
+                outer.set(outer.get() || legacy_keyword.get());
+            }
+            let check_order = wire || legacy_keyword.get();
+            return normalize_named_variant_alternatives(
+                alternatives
+                    .into_iter()
+                    .map(|(name, ty)| (check_order.then_some(name), ty)),
+                wire,
+            )
+            .map(ChType::Variant);
         }
     }
 
@@ -261,7 +303,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
     }
     if let Some(inner) = type_name.strip_prefix("JSON(") {
         if let Some(inner) = inner.strip_suffix(')') {
-            return parse_json_arguments(inner, depth);
+            return parse_json_arguments(inner, depth, mode);
         }
     }
 
@@ -278,7 +320,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
     // constructible and emittable, with its own one-byte-per-row wire layout.
     if let Some(inner) = type_name.strip_prefix("Tuple(") {
         if let Some(inner) = inner.strip_suffix(')') {
-            return parse_tuple_elements(inner, depth).map(ChType::Tuple);
+            return parse_tuple_elements(inner, depth, mode).map(ChType::Tuple);
         }
     }
 
@@ -301,7 +343,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
             // `parse_tuple_element` adds one more level, so pass `depth + 1` here
             // for the fields to land at `depth + 2` and stay inside the same
             // `MAX_TYPE_DEPTH` bound the physical decode recursion respects.
-            return parse_nested_elements(inner, depth + 1).map(ChType::Nested);
+            return parse_nested_elements(inner, depth + 1, mode).map(ChType::Nested);
         }
     }
 
@@ -344,7 +386,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
             if !is_simple_aggregate_func_spelling(func) {
                 return None;
             }
-            let inner_type = parse_ch_type_depth(parts[1].trim_matches(' '), depth + 1)?;
+            let inner_type = parse_ch_type_depth(parts[1].trim_matches(' '), depth + 1, mode)?;
             return Some(ChType::SimpleAggregateFunction {
                 func: func.to_string(),
                 inner: Box::new(inner_type),
@@ -380,7 +422,11 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
 
             let mut arguments = Vec::with_capacity(parts.len() - 1);
             for argument in &parts[1..] {
-                arguments.push(parse_ch_type_depth(argument.trim_matches(' '), depth + 1)?);
+                arguments.push(parse_ch_type_depth(
+                    argument.trim_matches(' '),
+                    depth + 1,
+                    mode,
+                )?);
             }
 
             let ch_type = ChType::AggregateFunction {
@@ -405,8 +451,8 @@ fn parse_ch_type_depth(type_name: &str, depth: usize) -> Option<ChType> {
             if parts.len() != 2 {
                 return None;
             }
-            let key = parse_ch_type_depth(parts[0].trim_matches(' '), depth + 1)?;
-            let value = parse_ch_type_depth(parts[1].trim_matches(' '), depth + 1)?;
+            let key = parse_ch_type_depth(parts[0].trim_matches(' '), depth + 1, mode)?;
+            let value = parse_ch_type_depth(parts[1].trim_matches(' '), depth + 1, mode)?;
             return Some(ChType::Map(Box::new(key), Box::new(value)));
         }
     }
@@ -745,8 +791,9 @@ pub(crate) fn unsupported_header_type_name(ch_type: &ChType) -> Option<String> {
             }
         }
         ChType::Variant(alternatives) => {
-            let normalized = normalize_variant_alternatives(alternatives.iter().cloned());
-            if normalized.as_ref() != Some(alternatives) {
+            if !normalize_variant_alternatives(alternatives)
+                .is_some_and(|normalized| normalized.into_iter().eq(alternatives))
+            {
                 Some(ch_type.to_string())
             } else {
                 alternatives.iter().find_map(unsupported_header_type_name)
@@ -798,11 +845,17 @@ pub(crate) fn unsupported_header_type_name(ch_type: &ChType) -> Option<String> {
 /// shared by the decoder parser and encode's semantic type validation so a
 /// caller-built noncanonical `ChType::Variant` cannot put child bodies under a
 /// discriminator order different from the server's.
-pub(crate) fn normalize_variant_alternatives(
-    alternatives: impl IntoIterator<Item = ChType>,
-) -> Option<Vec<ChType>> {
-    let mut canonical = std::collections::BTreeMap::<String, ChType>::new();
-    for alternative in alternatives {
+pub(crate) fn normalize_variant_alternatives(alternatives: &[ChType]) -> Option<Vec<&ChType>> {
+    normalize_named_variant_alternatives(alternatives.iter().map(|ty| (None, ty)), false)
+}
+
+fn normalize_named_variant_alternatives<'a, T: Borrow<ChType>>(
+    alternatives: impl IntoIterator<Item = (Option<&'a str>, T)>,
+    reject_duplicates: bool,
+) -> Option<Vec<T>> {
+    let mut canonical = std::collections::BTreeMap::new();
+    let mut check_order = false;
+    for (wire_name, alternative) in alternatives {
         // The server's `DataTypeVariant` constructor drops an alternative via
         // `isNothing(type)`, which tests the PHYSICAL type id, not the decorated
         // name. `SimpleAggregateFunction` is a pure name decoration
@@ -815,18 +868,39 @@ pub(crate) fn normalize_variant_alternatives(
         // (`alternative.to_string()`) because the server's map key is
         // `getName()`, which keeps the decoration; only this drop test resolves
         // the delegate.
-        if resolves_to_nothing(&alternative) {
+        let ty = alternative.borrow();
+        if resolves_to_nothing(ty) {
             continue;
         }
-        if !is_valid_variant_alternative(&alternative) {
+        if !is_valid_variant_alternative(ty) {
             return None;
         }
-        canonical.insert(alternative.to_string(), alternative);
+        let canonical_name = ty.to_string();
+        check_order |= wire_name.is_some_and(|name| name != canonical_name);
+        if let Some((previous_wire_name, _)) =
+            canonical.insert(canonical_name, (wire_name, alternative))
+        {
+            if reject_duplicates || previous_wire_name != wire_name {
+                return None;
+            }
+        }
     }
     if !(1..=u8::MAX as usize).contains(&canonical.len()) {
         return None;
     }
-    Some(canonical.into_values().collect())
+    // Textual headers carry the server's sort keys. Different quoting can
+    // change which alternative a wire discriminator names.
+    if check_order {
+        let mut previous = None;
+        for (canonical_name, (wire_name, _)) in &canonical {
+            let name = wire_name.unwrap_or(canonical_name);
+            if previous.is_some_and(|prev| prev >= name) {
+                return None;
+            }
+            previous = Some(name);
+        }
+    }
+    Some(canonical.into_values().map(|(_, ty)| ty).collect())
 }
 
 /// Whether `alternative`'s physical type is `Nothing` after resolving every
@@ -892,7 +966,11 @@ pub(crate) fn is_valid_tuple_element_names(elements: &[(Option<String>, ChType)]
 /// round-trip through `Display`), but `unsupported_header_type_name` enforces
 /// `checkTupleNames` uniformly, so both decode header validation and encode
 /// reject those shapes (via the Tuple delegation).
-fn parse_nested_elements(inner: &str, depth: usize) -> Option<Vec<(String, ChType)>> {
+fn parse_nested_elements(
+    inner: &str,
+    depth: usize,
+    mode: TypeParseMode<'_>,
+) -> Option<Vec<(String, ChType)>> {
     let trimmed = inner.trim_matches(' ');
     if trimmed.is_empty() {
         return None;
@@ -900,7 +978,7 @@ fn parse_nested_elements(inner: &str, depth: usize) -> Option<Vec<(String, ChTyp
     let parts = split_top_level_commas(trimmed)?;
     let mut fields = Vec::with_capacity(parts.len());
     for part in parts {
-        let (name, ch_type) = parse_tuple_element(part.trim_matches(' '), depth)?;
+        let (name, ch_type) = parse_tuple_element(part.trim_matches(' '), depth, mode)?;
         // Nested elements must be named; an unnamed one is a parse error.
         let name = name?;
         fields.push((name, ch_type));
@@ -925,7 +1003,7 @@ fn parse_nested_elements(inner: &str, depth: usize) -> Option<Vec<(String, ChTyp
 /// 1000) return `None` (-> `UnsupportedType`). Typed paths, skip paths, and skip
 /// regexps are sorted so the parsed type is already canonical and round-trips
 /// through `Display`.
-fn parse_json_arguments(inner: &str, depth: usize) -> Option<ChType> {
+fn parse_json_arguments(inner: &str, depth: usize, mode: TypeParseMode<'_>) -> Option<ChType> {
     let mut max_dynamic_paths = JSON_DEFAULT_MAX_DYNAMIC_PATHS;
     let mut max_dynamic_types = JSON_DEFAULT_MAX_DYNAMIC_TYPES;
     let mut seen_max_paths = false;
@@ -964,7 +1042,7 @@ fn parse_json_arguments(inner: &str, depth: usize) -> Option<ChType> {
             } else if let Some(path) = part.strip_prefix("SKIP ") {
                 skip_paths.push(parse_json_path_token(path.trim_matches(' '))?);
             } else {
-                typed_paths.push(parse_json_typed_path(part, depth)?);
+                typed_paths.push(parse_json_typed_path(part, depth, mode)?);
             }
         }
     }
@@ -1008,7 +1086,11 @@ fn json_named_argument<'a>(part: &'a str, name: &str) -> Option<&'a str> {
 /// [`parse_back_quoted_name`]) or a bare token running to the first space (which
 /// permits a dotted path like `a.b.c` that is not a valid single identifier).
 /// The remainder after the path is the element type, parsed at `depth + 1`.
-fn parse_json_typed_path(part: &str, depth: usize) -> Option<(String, ChType)> {
+fn parse_json_typed_path(
+    part: &str,
+    depth: usize,
+    mode: TypeParseMode<'_>,
+) -> Option<(String, ChType)> {
     let bytes = part.as_bytes();
     if bytes.first() == Some(&b'`') {
         let mut pos = 1usize;
@@ -1017,7 +1099,7 @@ fn parse_json_typed_path(part: &str, depth: usize) -> Option<(String, ChType)> {
         if rest.is_empty() {
             return None;
         }
-        let ch_type = parse_ch_type_depth(rest, depth + 1)?;
+        let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
         Some((name, ch_type))
     } else {
         let (path, rest) = part.split_once(' ')?;
@@ -1025,7 +1107,7 @@ fn parse_json_typed_path(part: &str, depth: usize) -> Option<(String, ChType)> {
         if path.is_empty() || rest.is_empty() {
             return None;
         }
-        let ch_type = parse_ch_type_depth(rest, depth + 1)?;
+        let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
         Some((path.to_string(), ch_type))
     }
 }
@@ -1293,11 +1375,13 @@ fn parse_enum_value(bytes: &[u8], pos: &mut usize) -> Option<i64> {
 /// [`parse_tuple_element`] at `depth + 1`. Any malformed element (unterminated
 /// quoting, a name without a type, an unknown element type) returns `None`
 /// (-> `UnsupportedType`); the type string is untrusted wire input, so this
-/// never panics. The server rejects empty names, the literal name `null`, and
-/// duplicate names at creation time, so an honest header never carries them;
-/// this parser accepts them as written rather than second-guessing (they are
-/// metadata only and round-trip through `Display`).
-fn parse_tuple_elements(inner: &str, depth: usize) -> Option<Vec<(Option<String>, ChType)>> {
+/// never panics. Name validation is separate from parsing. ClickHouse 26.3
+/// allows the exact name `null`, which newer servers and the codec reject.
+fn parse_tuple_elements(
+    inner: &str,
+    depth: usize,
+    mode: TypeParseMode<'_>,
+) -> Option<Vec<(Option<String>, ChType)>> {
     let trimmed = inner.trim_matches(' ');
     if trimmed.is_empty() {
         return Some(Vec::new());
@@ -1305,7 +1389,7 @@ fn parse_tuple_elements(inner: &str, depth: usize) -> Option<Vec<(Option<String>
     let parts = split_top_level_commas(trimmed)?;
     let mut elements = Vec::with_capacity(parts.len());
     for part in parts {
-        elements.push(parse_tuple_element(part.trim_matches(' '), depth)?);
+        elements.push(parse_tuple_element(part.trim_matches(' '), depth, mode)?);
     }
     Some(elements)
 }
@@ -1374,13 +1458,14 @@ fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
 /// (`Int32`), a bare-identifier name then the type (`a Int32`), or a
 /// backtick-quoted name then the type (`` `a b` Int32 ``).
 ///
-/// The bare named form is unambiguous because no ClickHouse type name contains
-/// a space outside parentheses or quotes: if the text before the first space is
-/// a valid bare identifier (the same [`crate::schema::is_bare_identifier`]
-/// predicate `Display` quotes by, so parse and render agree), the element is
-/// named; otherwise the whole text is parsed as an unnamed type (e.g.
-/// `Decimal(9, 4)`, whose space sits inside its parentheses).
-fn parse_tuple_element(part: &str, depth: usize) -> Option<(Option<String>, ChType)> {
+/// Supported type names have no spaces outside parentheses or quotes. An
+/// ASCII identifier before the first space is a field name, including keywords
+/// that older servers print without backticks.
+fn parse_tuple_element(
+    part: &str,
+    depth: usize,
+    mode: TypeParseMode<'_>,
+) -> Option<(Option<String>, ChType)> {
     let bytes = part.as_bytes();
     if bytes.first() == Some(&b'`') {
         let mut pos = 1usize;
@@ -1391,20 +1476,25 @@ fn parse_tuple_element(part: &str, depth: usize) -> Option<(Option<String>, ChTy
         if rest.is_empty() {
             return None; // a name with no type
         }
-        let ch_type = parse_ch_type_depth(rest, depth + 1)?;
+        let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
         return Some((Some(name), ch_type));
     }
     if let Some((first, rest)) = part.split_once(' ') {
-        if crate::schema::is_bare_identifier(first) {
+        if crate::schema::is_ascii_identifier(first) {
             let rest = rest.trim_matches(' ');
             if rest.is_empty() {
                 return None; // a name with no type
             }
-            let ch_type = parse_ch_type_depth(rest, depth + 1)?;
+            let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
+            if let TypeParseMode::Logical(Some(legacy_keyword)) = mode {
+                if !crate::schema::is_bare_identifier(first) {
+                    legacy_keyword.set(true);
+                }
+            }
             return Some((Some(first.to_string()), ch_type));
         }
     }
-    let ch_type = parse_ch_type_depth(part, depth + 1)?;
+    let ch_type = parse_ch_type_depth(part, depth + 1, mode)?;
     Some((None, ch_type))
 }
 
@@ -1614,6 +1704,115 @@ pub(crate) fn is_valid_map_key_type(key: &ChType) -> bool {
         ChType::Nullable(_) => false,
         ChType::LowCardinality(inner) => !matches!(inner.as_ref(), ChType::Nullable(_)),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tuple_field_name_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_variant_declarations_check_keyword_order() {
+        for (bare, quoted) in [
+            (
+                "Variant(\n    Tuple(a UInt8),\n    Tuple(values UInt8)\n)",
+                "Variant(Tuple(a UInt8), Tuple(`values` UInt8))",
+            ),
+            (
+                "Variant(Array(Nested(VaLuEs UInt8)), Array(Nested(X UInt8)))",
+                "Variant(Array(Nested(`VaLuEs` UInt8)), Array(Nested(X UInt8)))",
+            ),
+            (
+                "Variant(Array(Tuple(a UInt8)), Array(Tuple(from UInt8)))",
+                "Variant(Array(Tuple(a UInt8)), Array(Tuple(`from` UInt8)))",
+            ),
+            (
+                "Variant(Tuple(a String), Tuple(select UInt8))",
+                "Variant(Tuple(a String), Tuple(`select` UInt8))",
+            ),
+        ] {
+            assert_eq!(parse_ch_type(bare), None, "{bare}");
+            assert!(parse_ch_type(quoted).is_some(), "{quoted}");
+        }
+
+        assert_eq!(
+            parse_ch_type("Variant(UInt8, Tuple(values UInt8))"),
+            Some(ChType::Variant(vec![
+                ChType::Tuple(vec![(Some("values".into()), ChType::UInt8)]),
+                ChType::UInt8,
+            ])),
+        );
+    }
+
+    #[test]
+    fn legacy_variant_duplicates_check_every_spelling() {
+        assert_eq!(
+            parse_ch_type("Variant(Tuple(a UInt8), Tuple(values UInt8), Tuple(`values` UInt8))"),
+            None,
+        );
+        assert_eq!(
+            parse_ch_type("Variant(Tuple(values UInt8), Tuple(values UInt8), UInt8)"),
+            Some(ChType::Variant(vec![
+                ChType::Tuple(vec![(Some("values".into()), ChType::UInt8)]),
+                ChType::UInt8,
+            ])),
+        );
+    }
+
+    #[test]
+    fn keyword_and_type_names_parse_as_tuple_fields() {
+        let mut failures = Vec::new();
+        for name in [
+            "values", "Values", "from", "null", "NULL", "Null", "FROM", "distinct", "all", "table",
+            "select", "where", "order", "group", "limit", "as", "not", "and", "in", "array",
+            "tuple", "nullable", "map", "UInt8", "String", "Nullable",
+        ] {
+            let expected = ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]);
+            let bare = format!("Tuple({name} UInt8)");
+            let quoted = format!("Tuple(`{name}` UInt8)");
+            for input in [bare, quoted, expected.to_string()] {
+                if parse_ch_type(&input).as_ref() != Some(&expected) {
+                    failures.push(input);
+                }
+            }
+        }
+        assert!(failures.is_empty(), "failed to parse {failures:?}");
+    }
+
+    #[test]
+    fn bare_tuple_field_names_parse_in_nested_types() {
+        let mut failures = Vec::new();
+        for input in [
+            "Array(Tuple(values UInt8))",
+            "Map(String, Tuple(values UInt8))",
+            "Nullable(Tuple(values UInt8))",
+            "Tuple(values LowCardinality(String))",
+            "Tuple(outer Tuple(values UInt8))",
+            "Tuple(values String, b UInt8)",
+            "Nested(values UInt8)",
+        ] {
+            let quoted = input.replace("values", "`values`");
+            let expected = parse_ch_type(&quoted).expect("quoted field");
+            match parse_ch_type(input) {
+                Some(parsed) if parsed == expected => {
+                    assert_eq!(parse_ch_type(&parsed.to_string()), Some(parsed), "{input}");
+                }
+                _ => failures.push(input),
+            }
+        }
+        assert!(failures.is_empty(), "failed to parse {failures:?}");
+    }
+
+    #[test]
+    fn malformed_bare_tuple_fields_still_fail() {
+        for input in [
+            "Tuple(values)",
+            "Tuple(1abc UInt8)",
+            "Tuple(`values UInt8)",
+            "Tuple(values )",
+        ] {
+            assert_eq!(parse_ch_type(input), None, "{input}");
+        }
     }
 }
 

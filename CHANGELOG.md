@@ -7,6 +7,11 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- Accept unquoted keyword field names in `Tuple` and `Nested` type strings
+  from older ClickHouse servers. Native decode returns `UnsupportedType` when
+  these names change Variant or Dynamic V1/V2 discriminator order. The type
+  parser rejects bare names that need quoting, such as `from`, `values` or
+  `select`, in Variant declarations when quoting them would change the order.
 - `ch-tcp-proto`: `insert_data` can send Native blocks before `InsertSchema`.
   If the server replies with an Exception or EndOfStream before the schema
   after early data was queued, the connection is no longer reusable.

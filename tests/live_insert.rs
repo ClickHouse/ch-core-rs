@@ -50,6 +50,7 @@ const DYNAMIC_BINARY_TABLE: &str = "ch_core_rs_encode_dynamic_binary_test";
 const JSON_TABLE: &str = "ch_core_rs_encode_json_test";
 const JSON_BINARY_TABLE: &str = "ch_core_rs_encode_json_binary_test";
 const SHARED_CELLS_TABLE: &str = "ch_core_rs_encode_shared_cells_test";
+const TUPLE_KEYWORDS_TABLE: &str = "ch_core_rs_encode_tuple_keywords_test";
 
 /// The canonical `JSON` type declaration reused by the JSON round-trip tests.
 /// `max_dynamic_paths=1` forces overflow to shared data; the typed path never
@@ -1601,6 +1602,57 @@ fn column_repr(batch: &ch_core_rs::batch::ChunkedBatch, col: usize) -> Vec<Strin
         out.extend(vals);
     }
     out
+}
+
+#[test]
+#[ignore = "requires a live ClickHouse server; run with --ignored"]
+fn tuple_keyword_fields_roundtrip_through_server() {
+    let server = Server::from_env();
+    let batch = ColBatch::new(
+        Schema::new(vec![
+            Field {
+                name: "tp".into(),
+                ch_type: parse_ch_type("Tuple(`values` String, b UInt8)").unwrap(),
+            },
+            Field {
+                name: "extra".into(),
+                ch_type: parse_ch_type("Tuple(`from` UInt8)").unwrap(),
+            },
+        ]),
+        vec![
+            Column::Tuple(TupleColumn::new(
+                vec![
+                    Column::Utf8(utf8_column(&[b"user_1"])),
+                    Column::UInt8(PrimitiveColumn::new(vec![13])),
+                ],
+                1,
+            )),
+            Column::Tuple(TupleColumn::new(
+                vec![Column::UInt8(PrimitiveColumn::new(vec![79]))],
+                1,
+            )),
+        ],
+        1,
+    );
+
+    server.ddl(&format!("DROP TABLE IF EXISTS {TUPLE_KEYWORDS_TABLE}"));
+    server.ddl(&format!(
+        "CREATE TABLE {TUPLE_KEYWORDS_TABLE} \
+         (tp Tuple(values String, b UInt8), extra Tuple(from UInt8)) ENGINE = Memory"
+    ));
+    let bytes = encode_block(&batch, &EncodeOptions::default()).expect("encode tuple batch");
+    server.insert_native_into(TUPLE_KEYWORDS_TABLE, &bytes);
+    let native = server.select(&format!(
+        "SELECT tp, extra FROM {TUPLE_KEYWORDS_TABLE} FORMAT Native"
+    ));
+    server.ddl(&format!("DROP TABLE {TUPLE_KEYWORDS_TABLE}"));
+
+    let decoded =
+        decode_all_bytes(&native, &DecodeOptions::default()).expect("decode server tuple response");
+    let sent = single_block(&batch);
+    assert_eq!(decoded.schema, sent.schema);
+    assert_eq!(column_repr(&decoded, 0), column_repr(&sent, 0));
+    assert_eq!(column_repr(&decoded, 1), column_repr(&sent, 1));
 }
 
 #[test]

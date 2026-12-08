@@ -9,6 +9,67 @@ fn as_variant(column: &Column) -> &crate::column::VariantColumn {
 }
 
 #[test]
+fn variant_rejects_legacy_keyword_names_that_change_discriminators() {
+    let name = "Variant(Tuple(a UInt8), Tuple(values UInt8))";
+    let data = BlockBuilder::new()
+        .header(1, 1)
+        .column_header("v", name)
+        .raw_bytes(&0u64.to_le_bytes())
+        .raw_bytes(&[1, 13])
+        .build();
+    let options = DecodeOptions::default();
+    assert!(matches!(
+        decode_all_bytes(&data, &options),
+        Err(DecodeError::UnsupportedType { .. })
+    ));
+    assert!(matches!(
+        crate::native::stream_decoder::BlockScanner::new(options).scan(&data),
+        Err(DecodeError::UnsupportedType { .. })
+    ));
+
+    let unchanged = "Variant(UInt8, Tuple(values UInt8))";
+    let canonical = "Variant(Tuple(`values` UInt8), UInt8)";
+    assert_eq!(parse_native_type(unchanged).unwrap().to_string(), canonical,);
+}
+
+#[test]
+fn variant_rejects_duplicate_canonical_wire_alternatives() {
+    let name = "Variant(Tuple(values UInt8), Tuple(`values` UInt8), UInt8)";
+    let data = BlockBuilder::new()
+        .header(1, 1)
+        .column_header("v", name)
+        .raw_bytes(&0u64.to_le_bytes())
+        .raw_bytes(&[1, 13])
+        .build();
+    assert!(matches!(
+        decode_all_bytes(&data, &DecodeOptions::default()),
+        Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == name
+    ));
+}
+
+#[test]
+fn variant_decodes_backticked_keyword_in_canonical_order() {
+    let name = "Variant(Tuple(`values` UInt8), Tuple(a UInt8))";
+    let data = BlockBuilder::new()
+        .header(1, 1)
+        .column_header("v", name)
+        .raw_bytes(&0u64.to_le_bytes())
+        .raw_bytes(&[0, 13])
+        .build();
+    let decoded = decode_all_bytes(&data, &DecodeOptions::default()).unwrap();
+    let variant = as_variant(decoded.chunks[0].column(0));
+    assert_eq!(decoded.schema.fields[0].ch_type.to_string(), name);
+    assert_eq!(variant.value_position(0), Some((0, 0)));
+    let Column::Tuple(tuple) = &variant.variants[0] else {
+        panic!("expected a Tuple child");
+    };
+    let Column::UInt8(value) = &tuple.fields[0] else {
+        panic!("expected a UInt8 field");
+    };
+    assert_eq!(value.values, [13]);
+}
+
+#[test]
 fn test_parse_variant_normalizes_server_order() {
     assert_eq!(
         parse_ch_type("Variant(UInt64, String, String, Nothing)"),
@@ -17,6 +78,12 @@ fn test_parse_variant_normalizes_server_order() {
     assert_eq!(
         ChType::Variant(vec![ChType::String, ChType::UInt64]).to_string(),
         "Variant(String, UInt64)"
+    );
+    assert_eq!(
+        parse_ch_type("Variant(Tuple(`z` UInt8), Tuple(b UInt8))")
+            .unwrap()
+            .to_string(),
+        "Variant(Tuple(b UInt8), Tuple(z UInt8))"
     );
 
     // Direct nullable-like alternatives are forbidden; intrinsic discriminator
