@@ -36,7 +36,7 @@ def client_hello(user):
     )
 
 
-def read_hello(reader):
+def read_hello(reader, expected=(26, 8, 1, 54492)):
     if reader.uint() != 0:
         raise ValueError("expected Server Hello")
     name = reader.string().decode()
@@ -44,7 +44,7 @@ def read_hello(reader):
     timezone, display, patch = (
         reader.string().decode(), reader.string().decode(), reader.uint()
     )
-    if (major, minor, patch, revision) != (26, 8, 1, 54492):
+    if (major, minor, patch, revision) != expected:
         raise ValueError(f"unexpected TCP server: {major}.{minor}.{patch}/{revision}")
     return {
         "name": name, "major": major, "minor": minor, "patch": patch,

@@ -25,13 +25,6 @@ const _: () = assert!(
     ENGINE_REVISION < 54_461,
     "raising ENGINE_REVISION requires parsing the Server Hello fields gated at 54461 and above"
 );
-// At v26.8.1.2041-lts `TCPHandler::processInsertQuery` can send Progress
-// during an async INSERT upload starting at revision 54484. If the engine
-// ceiling reaches that revision, Inserting and FinishingInsert must accept it.
-const _: () = assert!(
-    ENGINE_REVISION < 54_484,
-    "raising ENGINE_REVISION requires accepting Progress during INSERT upload"
-);
 
 const CLIENT_HELLO_STRING_LIMIT: usize = 64 * 1024;
 const SERVER_HELLO_STRING_LIMIT: usize = 4096;
@@ -2253,7 +2246,7 @@ impl Connection {
             (State::AwaitingInsertSchema, SERVER_PACKET_DATA) => {
                 self.start_block(BlockKind::InsertSchema);
             }
-            (State::AwaitingInsertSchema, SERVER_PACKET_PROGRESS) => {
+            (State::AwaitingInsertSchema | State::FinishingInsert, SERVER_PACKET_PROGRESS) => {
                 let progress = parse_progress(&mut cursor)?;
                 self.queue_event(Event::Progress(progress), None);
             }

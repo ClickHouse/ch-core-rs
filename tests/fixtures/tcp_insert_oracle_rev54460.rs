@@ -112,4 +112,19 @@ const ORACLES: &[CaptureOracle] = &[
         ], completion: &[
         ],
     },
+    CaptureOracle { label: "progress_after_finish", sql: "INSERT INTO ch_core_tcp_insert_fixture (n, s) VALUES",
+        schema: &[
+            Expected::Block(10, 2, 345), // Log
+            Expected::TableColumns(b"", b"columns format version: 1\n2 columns:\n`n` UInt64\n`s` String\n"),
+            Expected::Block(1, 411, 30), // InsertSchema
+        ], midupload: &[
+        ], completion: &[
+            Expected::Block(10, 2, 286), // Log
+            Expected::Block(14, 290, 1141), // ProfileEvents
+            Expected::Progress([0, 0, 0, 0, 0, 70774584]),
+            Expected::Block(14, 1443, 858), // ProfileEvents
+            Expected::Block(10, 2303, 455), // Log
+            Expected::EndOfStream,
+        ],
+    },
 ];

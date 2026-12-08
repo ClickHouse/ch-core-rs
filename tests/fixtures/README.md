@@ -463,12 +463,19 @@ with raw EOS at this revision.
 
 ## Revision 54460 INSERT capture workflow
 
-The INSERT fixtures were captured on 2026-11-10 from local ClickHouse
+The original INSERT fixtures were captured on 2026-11-10 from local ClickHouse
 `26.8.1.2041`, matched to source tag `v26.8.1.2041-lts`, at revision 54460.
-Regenerate using only Python's standard library:
+Regenerate them using only Python's standard library:
 
 ```sh
 no_proxy=127.0.0.1 NO_PROXY=127.0.0.1 python3 -B scripts/gen_tcp_insert_fixtures.py
+```
+
+For `progress_after_finish`, run ClickHouse `26.3.10.62` and set
+`.server-ref` to `v26.3.10.62-lts`:
+
+```sh
+no_proxy=127.0.0.1 NO_PROXY=127.0.0.1 python3 -B scripts/gen_tcp_insert_fixtures.py --cases progress_after_finish
 ```
 
 Run the offline parser, request-byte, and oracle regression check without a
@@ -481,7 +488,7 @@ python3 -B scripts/gen_tcp_insert_fixtures.py --check
 
 Use `--cases <case> ...` to refresh selected cases while preserving the other
 captures. Unknown labels are rejected before connecting, and a partial refresh
-updates the capture date and server version. The generator restricts the host
+records the capture date and server version. The generator restricts the host
 to `127.0.0.1`, bypasses proxies, checks HTTP and TCP versions and
 `.server-ref`, and uses `default` with an empty password. Its Query packet has
 fixed INSERT-specific ClientInfo values and settings, independent of the
@@ -497,7 +504,7 @@ server telemetry received between upload blocks, client upload terminator, and
 server completion response. The manifest builds `exchange_order` from the
 stages actually sent or received. The initial response retains the historical
 `schema` filename even when it ends in EOS without a schema. Empty files mean
-that stage did not occur. Nine cases cover:
+that stage did not occur. The cases cover:
 
 - `multi`: two upload blocks containing `(13, user_1)`, `(79, user_2)`, and
   `(17, empty String)`. HTTP verifies all three rows.
@@ -523,6 +530,9 @@ that stage did not occur. Nine cases cover:
 - `inline_async`: SQL enables `async_insert=1, wait_for_async_insert=1` and
   contains `(79, user_2)`. It completes with EOS without requesting an upload
   schema. HTTP verifies the completed insertion.
+- `progress_after_finish`: a client-fed INSERT uploads `(13, user_1)`. The
+  server sends Progress after the upload terminator and before EOS. HTTP
+  verifies the completed insertion.
 
 The streaming schema responses include Log, TableColumns, and a zero-row
 schema-bearing Data packet. Inline and SELECT responses include actual

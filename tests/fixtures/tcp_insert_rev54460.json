@@ -1997,6 +1997,295 @@
       },
       "exception_phase": null,
       "completion_probe": null
+    },
+    "progress_after_finish": {
+      "sql": "INSERT INTO ch_core_tcp_insert_fixture (n, s) VALUES",
+      "query_id": "ch-core-insert-fixture-progress_after_finish",
+      "schema_packets": [
+        {
+          "code": 10,
+          "offset": 0,
+          "name": "",
+          "rows": 1,
+          "columns": 8,
+          "schema": [
+            [
+              "event_time",
+              "DateTime"
+            ],
+            [
+              "event_time_microseconds",
+              "UInt32"
+            ],
+            [
+              "host_name",
+              "String"
+            ],
+            [
+              "query_id",
+              "String"
+            ],
+            [
+              "thread_id",
+              "UInt64"
+            ],
+            [
+              "priority",
+              "Int8"
+            ],
+            [
+              "source",
+              "String"
+            ],
+            [
+              "text",
+              "String"
+            ]
+          ],
+          "block_offset": 2,
+          "block_length": 345,
+          "length": 347
+        },
+        {
+          "code": 11,
+          "offset": 347,
+          "external_table": "",
+          "external_table_hex": "",
+          "columns_description": "columns format version: 1\n2 columns:\n`n` UInt64\n`s` String\n",
+          "columns_description_hex": "636f6c756d6e7320666f726d61742076657273696f6e3a20310a3220636f6c756d6e733a0a606e602055496e7436340a60736020537472696e670a",
+          "length": 62
+        },
+        {
+          "code": 1,
+          "offset": 409,
+          "name": "",
+          "rows": 0,
+          "columns": 2,
+          "schema": [
+            [
+              "n",
+              "UInt64"
+            ],
+            [
+              "s",
+              "String"
+            ]
+          ],
+          "block_offset": 411,
+          "block_length": 30,
+          "length": 32
+        }
+      ],
+      "midupload_packets": [],
+      "completion_packets": [
+        {
+          "code": 10,
+          "offset": 0,
+          "name": "",
+          "rows": 1,
+          "columns": 8,
+          "schema": [
+            [
+              "event_time",
+              "DateTime"
+            ],
+            [
+              "event_time_microseconds",
+              "UInt32"
+            ],
+            [
+              "host_name",
+              "String"
+            ],
+            [
+              "query_id",
+              "String"
+            ],
+            [
+              "thread_id",
+              "UInt64"
+            ],
+            [
+              "priority",
+              "Int8"
+            ],
+            [
+              "source",
+              "String"
+            ],
+            [
+              "text",
+              "String"
+            ]
+          ],
+          "block_offset": 2,
+          "block_length": 286,
+          "length": 288
+        },
+        {
+          "code": 14,
+          "offset": 288,
+          "name": "",
+          "rows": 18,
+          "columns": 6,
+          "schema": [
+            [
+              "host_name",
+              "String"
+            ],
+            [
+              "current_time",
+              "DateTime"
+            ],
+            [
+              "thread_id",
+              "UInt64"
+            ],
+            [
+              "type",
+              "Enum8('increment' = 1, 'gauge' = 2)"
+            ],
+            [
+              "name",
+              "String"
+            ],
+            [
+              "value",
+              "Int64"
+            ]
+          ],
+          "block_offset": 290,
+          "block_length": 1141,
+          "length": 1143
+        },
+        {
+          "code": 3,
+          "offset": 1431,
+          "progress": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            70774584
+          ],
+          "length": 10
+        },
+        {
+          "code": 14,
+          "offset": 1441,
+          "name": "",
+          "rows": 13,
+          "columns": 6,
+          "schema": [
+            [
+              "host_name",
+              "String"
+            ],
+            [
+              "current_time",
+              "DateTime"
+            ],
+            [
+              "thread_id",
+              "UInt64"
+            ],
+            [
+              "type",
+              "Enum8('increment' = 1, 'gauge' = 2)"
+            ],
+            [
+              "name",
+              "String"
+            ],
+            [
+              "value",
+              "Int64"
+            ]
+          ],
+          "block_offset": 1443,
+          "block_length": 858,
+          "length": 860
+        },
+        {
+          "code": 10,
+          "offset": 2301,
+          "name": "",
+          "rows": 2,
+          "columns": 8,
+          "schema": [
+            [
+              "event_time",
+              "DateTime"
+            ],
+            [
+              "event_time_microseconds",
+              "UInt32"
+            ],
+            [
+              "host_name",
+              "String"
+            ],
+            [
+              "query_id",
+              "String"
+            ],
+            [
+              "thread_id",
+              "UInt64"
+            ],
+            [
+              "priority",
+              "Int8"
+            ],
+            [
+              "source",
+              "String"
+            ],
+            [
+              "text",
+              "String"
+            ]
+          ],
+          "block_offset": 2303,
+          "block_length": 455,
+          "length": 457
+        },
+        {
+          "code": 5,
+          "offset": 2758,
+          "length": 1
+        }
+      ],
+      "exchange_order": [
+        "request",
+        "schema",
+        "upload",
+        "finish",
+        "completion"
+      ],
+      "upload_blocks": [
+        {
+          "offset": 0,
+          "length": 47,
+          "rows": [
+            [
+              13,
+              "user_1"
+            ]
+          ]
+        }
+      ],
+      "verified_http_rows": "{\"n\":13,\"s\":\"user_1\"}",
+      "http_verification": {
+        "status": "verified",
+        "rows": "{\"n\":13,\"s\":\"user_1\"}"
+      },
+      "exception_phase": null,
+      "completion_probe": null,
+      "captured_on": "2026-12-08",
+      "server_version": "26.3.10.62",
+      "source_tag": "v26.3.10.62-lts"
     }
   },
   "files": {
@@ -2215,6 +2504,30 @@
     "tcp_insert_inline_async_completion_rev54460.bytes": {
       "length": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "tcp_insert_progress_after_finish_request_rev54460.bytes": {
+      "length": 274,
+      "sha256": "e3cb93d583e78f0f50177a771abc6e3c33bd8122ab595511f6c69461fa8aa97d"
+    },
+    "tcp_insert_progress_after_finish_schema_rev54460.bytes": {
+      "length": 441,
+      "sha256": "4801c630e0214a695e70528e6aa8165e8d9d531a35c8e9c9e9c3e0bf25b3663f"
+    },
+    "tcp_insert_progress_after_finish_upload_rev54460.bytes": {
+      "length": 47,
+      "sha256": "5c16ad450d05af2ee3ad9a61a5bebf42a3bf2bb361f0d7987bef469636c0be7b"
+    },
+    "tcp_insert_progress_after_finish_finish_rev54460.bytes": {
+      "length": 12,
+      "sha256": "fa4a938017a5aad5705253983a9dd6128b47c78573fa3bb2c7f1668c86ed76fe"
+    },
+    "tcp_insert_progress_after_finish_midupload_rev54460.bytes": {
+      "length": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "tcp_insert_progress_after_finish_completion_rev54460.bytes": {
+      "length": 2759,
+      "sha256": "a92a1994027f88d0d5733485882166103e6ad0b40f0fcd35f3de9365228b8cc0"
     }
   }
 }

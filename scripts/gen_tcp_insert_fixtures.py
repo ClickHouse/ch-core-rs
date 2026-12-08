@@ -29,6 +29,9 @@ ORACLE = "tcp_insert_oracle_rev54460.rs"
 FINISH = varuint(2) + string("") + query.EMPTY_BLOCK
 REVISION = 54460
 VERSION = "26.8.1.2041"
+PROGRESS_CASE = "progress_after_finish"
+PROGRESS_VERSION = "26.3.10.62"
+PROGRESS_HELLO = (26, 3, 10, 54483)
 CLIENT_NAME = "ch-core-insert-fixture"
 CLIENT_VERSION_MAJOR = 26
 CLIENT_VERSION_MINOR = 8
@@ -221,7 +224,10 @@ def main():
     parser.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
     parser.add_argument("--http-port", type=int, default=8123)
     parser.add_argument("--tcp-port", type=int, default=9000)
-    parser.add_argument("--cases", nargs="*", help="Capture selected cases and preserve other fixtures")
+    parser.add_argument("--cases", nargs="*", help=(
+        "Capture selected cases and preserve other fixtures. Capture "
+        f"{PROGRESS_CASE} separately on {PROGRESS_VERSION}."
+    ))
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "tests/fixtures")
     parser.add_argument("--check", action="store_true",
                         help="Parse committed response bytes without contacting a server")
@@ -236,6 +242,10 @@ def main():
         "midupload": [[(13, "user_1")], [(79, "user_2")]],
         "inline_values": [], "insert_select": [], "inline_async": [],
     }
+    capture_progress = args.cases == [PROGRESS_CASE]
+    if capture_progress:
+        cases = {PROGRESS_CASE: [[(13, "user_1")]]}
+    expected_version = PROGRESS_VERSION if capture_progress else VERSION
     if args.cases:
         unknown = sorted(set(args.cases) - set(cases))
         if unknown:
@@ -250,15 +260,16 @@ def main():
 
     version = http("SELECT version()")
     reference = (Path(__file__).resolve().parents[1] / ".server-ref").read_text().strip()
-    if version != VERSION or reference != f"v{VERSION}-lts":
+    if version != expected_version or reference != f"v{expected_version}-lts":
         raise ValueError(f"capture pin mismatch: {version}/{reference}")
     manifest_path = args.output / "tcp_insert_rev54460.json"
-    manifest = json.loads(manifest_path.read_text()) if args.cases and manifest_path.exists() else {
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {
         "captured_on": date.today().isoformat(), "server_version": version,
         "source_tag": reference, "declared_revision": REVISION,
         "host": args.host, "queries": {}, "files": {}}
-    manifest.update(captured_on=date.today().isoformat(), server_version=version,
-                    source_tag=reference, declared_revision=REVISION, host=args.host)
+    if not capture_progress:
+        manifest.update(captured_on=date.today().isoformat(), server_version=version,
+                        source_tag=reference, declared_revision=REVISION, host=args.host)
     files = {}
     http(f"DROP TABLE IF EXISTS {TABLE}")
     try:
@@ -298,7 +309,10 @@ def main():
                 sock.sendall(client_hello())
                 with sock.makefile("rb", buffering=0) as source:
                     reader = Reader(source)
-                    read_hello(reader)
+                    if capture_progress:
+                        read_hello(reader, expected=PROGRESS_HELLO)
+                    else:
+                        read_hello(reader)
                     sock.sendall(string("") + request)
                     schema, schema_packets = response(reader, schema_only=True)
                     if label == "before_schema":
@@ -375,6 +389,8 @@ def main():
                             completion, completion_packets = response(reader)
                             exchange_order.append("completion")
                         assert completion_packets[-1]["code"] == (2 if label == "completion_exception" else 5)
+                        if capture_progress:
+                            assert any(p["code"] == 3 for p in completion_packets)
                         if label == "completion_exception" and exception_phase is None:
                             exception_phase = "after_upload_terminator"
             actual = http(f"SELECT n, s FROM {TABLE} ORDER BY n FORMAT JSONEachRow")
@@ -395,6 +411,9 @@ def main():
                      ),
                      "exception_phase": exception_phase,
                      "completion_probe": completion_probe}
+            if capture_progress:
+                entry.update(captured_on=date.today().isoformat(), server_version=version,
+                             source_tag=reference)
             manifest["queries"][label] = entry
             for stage, data in [("request", request), ("schema", schema), ("upload", upload),
                                 ("finish", finish), ("midupload", midupload), ("completion", completion)]:

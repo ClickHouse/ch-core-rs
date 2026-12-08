@@ -393,7 +393,8 @@ has been sent early, checking the schema can no longer prevent an INSERT
 with mismatched columns. `finish_insert()` queues the empty Data marker and
 ends the upload. In `Inserting` it enters `FinishingInsert` immediately.
 Flush the marker, then keep feeding and draining through
-`Event::EndOfStream`. Log and ProfileEvents may arrive during the exchange. An
+`Event::EndOfStream`. Log and ProfileEvents may arrive during the exchange.
+Some server versions also send Progress after the upload terminator. An
 Exception at any phase is an `Event::Exception`; stop uploading and report it.
 INSERT Exceptions discard queued upload bytes. After `insert_data` succeeds
 before the schema, an Exception or EndOfStream before the schema retires the
@@ -418,7 +419,8 @@ blocks to bound queued upload memory. Upload calls can proceed while Log or
 ProfileEvents packets are partially received or queued. The same applies to
 `finish_insert`. Drivers should still feed and drain incoming events regularly.
 Any other partly received or undrained packet, including TableColumns and
-Progress before the schema, blocks upload until it is drained.
+Progress before the schema, blocks upload until it is complete and its event
+is drained.
 
 ## Contract
 

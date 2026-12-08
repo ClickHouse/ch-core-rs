@@ -87,6 +87,7 @@ const CAPTURES: &[Capture] = &[
     capture!("inline_values"),
     capture!("insert_select"),
     capture!("inline_async"),
+    capture!("progress_after_finish"),
 ];
 
 fn ready() -> Connection {
@@ -212,6 +213,7 @@ fn encoded_blocks(capture: &Capture) -> Vec<Vec<u8>> {
         "zero_rows" => vec![vec![]],
         "completion_exception" => vec![vec![(179, "rejected")]],
         "midupload" => vec![vec![(13, "user_1")], vec![(79, "user_2")]],
+        "progress_after_finish" => vec![vec![(13, "user_1")]],
         _ => vec![],
     };
     let mut blocks = Vec::new();
