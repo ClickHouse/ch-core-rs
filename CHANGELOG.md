@@ -7,6 +7,8 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+## v0.3.4
+
 - `decode_binary_value` and `encode_binary_value` support `Dynamic` in shared
   cells, including `Array(Dynamic)` and declared JSON paths.
 
