@@ -2493,7 +2493,11 @@ A single Dynamic value carries a descriptor and one payload. A bare `Nothing`
 descriptor denotes NULL. The decoded column uses one SharedVariant child for
 all non-null values, and an empty SharedVariant child when every row is NULL.
 The writer accepts SharedVariant and typed children and uses the same layout
-for any `max_types`. The depth budget includes runtime descriptors, while the
+for any `max_types`. A typed child must be a legal Variant alternative, the same
+rule `encode_block` applies, so `Nothing`, `Nullable`,
+`LowCardinality(Nullable)`, `Variant`, and `Dynamic` children are `Invalid`.
+`Nullable(Dynamic)` and `LowCardinality(Dynamic)` are `Invalid` in both
+directions, including behind a dictionary column. The depth budget includes runtime descriptors, while the
 intrinsic NULL marker fits at the last allowed Dynamic depth. Single-value
 JSON decodes into the same structured column model as bulk JSON. Declared typed
 paths keep their child columns, while all other paths use tagged shared-data

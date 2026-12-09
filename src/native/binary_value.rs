@@ -49,6 +49,7 @@ use crate::native::type_binary::{
     check_type_construction, read_binary_type, write_binary_type, BinaryTypeError,
     MAX_BINARY_TYPE_COMPLEXITY,
 };
+use crate::native::type_parser::{is_valid_variant_alternative, resolves_to_nothing};
 use crate::native::varint::{write_varint, ByteReader};
 use crate::schema::{ChType, QBitElementType, GEOMETRY_EXPANSION_DEPTH};
 
@@ -420,7 +421,14 @@ impl ValueBuilder {
             },
             // A LowCardinality single value carries no dictionary framing; the
             // decoded column is the plain inner column.
-            ChType::LowCardinality(inner) => Self::new(inner, depth + 1)?,
+            ChType::LowCardinality(inner) => {
+                if resolves_to_dynamic(inner) {
+                    return Err(BinaryValueError::Invalid(format!(
+                        "{ch_type} is not a valid type"
+                    )));
+                }
+                Self::new(inner, depth + 1)?
+            }
             ChType::Array(inner) => {
                 let elements = Self::new(inner, depth + 1)?;
                 Self::Array {
@@ -1489,9 +1497,7 @@ fn check_type(
         check.descriptor_nodes = check.descriptor_nodes.saturating_add(1);
         match ch_type {
             ChType::Nullable(inner) => {
-                if matches!(column, Some(Column::Dynamic(_))) {
-                    check.matches = false;
-                }
+                check.matches &= !resolves_to_dynamic(inner);
                 ch_type = inner;
             }
             ChType::SimpleAggregateFunction { inner, .. } => {
@@ -1502,6 +1508,7 @@ fn check_type(
                 return Some(check);
             }
             ChType::LowCardinality(inner) => {
+                check.matches &= !resolves_to_dynamic(inner);
                 if let Some(Column::Dictionary(dict)) = column {
                     column = Some(dict.values.as_ref());
                 }
@@ -1671,6 +1678,14 @@ fn check_type(
             }
         }
         depth += 1;
+    }
+}
+
+/// Whether `ch_type` is `Dynamic` after alias expansion.
+fn resolves_to_dynamic(ch_type: &ChType) -> bool {
+    match ch_type.physical_delegate_ref() {
+        Some(delegate) => resolves_to_dynamic(delegate.as_ref()),
+        None => matches!(ch_type, ChType::Dynamic { .. }),
     }
 }
 
@@ -1939,6 +1954,11 @@ fn write_dynamic_child(
                 return Err(mismatch(ch_type));
             }
             check_type_construction(ch_type).map_err(type_error)?;
+            if resolves_to_nothing(ch_type) || !is_valid_variant_alternative(ch_type) {
+                return Err(BinaryValueError::Invalid(format!(
+                    "{ch_type} cannot be a Dynamic child type"
+                )));
+            }
             write_binary_type(buf, ch_type);
             encode_value(buf, ch_type, values, offset, depth)
         }
@@ -2540,11 +2560,56 @@ mod tests {
             encode_binary_value(&mut Vec::new(), &nullable, &column, 0),
             Err(BinaryValueError::Invalid(_))
         ));
-        let alias = ChType::Nullable(Box::new(ChType::LowCardinality(Box::new(ty))));
-        assert!(matches!(
-            encode_binary_value(&mut Vec::new(), &alias, &column, 0),
-            Err(BinaryValueError::Invalid(_))
+        let low_cardinality = ChType::LowCardinality(Box::new(ty));
+        let nullable_low_cardinality = ChType::Nullable(Box::new(low_cardinality.clone()));
+        let dictionary = Column::Dictionary(crate::column::DictionaryColumn::new(
+            vec![0],
+            column.clone(),
         ));
+        for wrapped in [&low_cardinality, &nullable_low_cardinality] {
+            for bytes in [b"\x00".as_slice(), b"\x00\x00"] {
+                assert!(matches!(
+                    decode_binary_value(wrapped, bytes),
+                    Err(BinaryValueError::Invalid(_))
+                ));
+            }
+            for value in [&column, &dictionary] {
+                let mut buf = vec![0xaa];
+                assert!(matches!(
+                    encode_binary_value(&mut buf, wrapped, value, 0),
+                    Err(BinaryValueError::Invalid(_))
+                ));
+                assert_eq!(buf, [0xaa]);
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_typed_child_must_be_a_variant_alternative() {
+        let inner = decode_binary_value(&parse("Dynamic"), b"\x15\x01x").unwrap();
+        for (ch_type, values) in [
+            (parse("Dynamic"), inner),
+            (
+                parse("Nullable(Int32)"),
+                Column::Int32(PrimitiveColumn::new(vec![13])),
+            ),
+            (
+                parse("LowCardinality(Nullable(String))"),
+                Column::Utf8(Utf8Column::new(vec![0, 6], b"user_1".to_vec())),
+            ),
+            (ChType::Nothing, Column::Nothing(NothingColumn::new(1))),
+        ] {
+            let column = Column::Dynamic(
+                DynamicColumn::try_new(&[0], vec![DynamicChild::Typed { ch_type, values }])
+                    .unwrap(),
+            );
+            let mut buf = vec![0xaa];
+            assert!(matches!(
+                encode_binary_value(&mut buf, &parse("Dynamic"), &column, 0),
+                Err(BinaryValueError::Invalid(reason)) if reason.contains("Dynamic child type")
+            ));
+            assert_eq!(buf, [0xaa]);
+        }
     }
 
     #[test]
