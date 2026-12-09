@@ -16,7 +16,10 @@ version; patch releases remain backward compatible.
 - Native encode uses the supplied Variant member order and Dynamic typed child
   order without checking or reordering them. Callers must match the target
   server header order, for example by using `parse_wire_type` on the insert
-  schema.
+  schema. A Dynamic column without SharedVariant is the exception. By default
+  it is converted to V1/V2 with its typed children sorted by rendered name,
+  which can swap keyword Tuple children on servers before 26.5. Set
+  `flattened_dynamic` to keep their order.
 - Binary Variant descriptors with more than 255 alternatives fail before
   decoding the alternatives.
 
