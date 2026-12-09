@@ -270,35 +270,24 @@ fn assert_heterogeneous_json_cell(cell: &[u8]) {
 
 fn assert_json_mixed_rows(batch: &ChunkedBatch) {
     use ch_core_rs::native::binary_value::{
-        decode_binary_value, encode_binary_value, BinaryValueError,
+        decode_binary_value, encode_binary_value, read_binary_type_prefix,
     };
+    let json = json_type(JSON_DEFAULT_MAX_DYNAMIC_PATHS, vec![]);
     assert_eq!(batch.num_rows(), 4);
     let mut n = 0;
     for chunk in &batch.chunks {
         for row in 0..chunk.num_rows {
-            let mut encoded = vec![0xab];
-            let result = encode_binary_value(
-                &mut encoded,
-                &json_type(JSON_DEFAULT_MAX_DYNAMIC_PATHS, vec![]),
-                chunk.column(0),
-                row,
-            );
-            if n == 1 {
-                assert!(matches!(result, Err(BinaryValueError::Unsupported(_))));
-                assert_eq!(encoded, [0xab]);
-            } else {
-                result.unwrap();
-                let column = decode_binary_value(
-                    &json_type(JSON_DEFAULT_MAX_DYNAMIC_PATHS, vec![]),
-                    &encoded[1..],
-                )
-                .unwrap();
-                if n == 3 {
-                    let body = structured_json(&column);
-                    assert_eq!(body.shared_paths.value(0), b"mix");
-                    let cell = body.shared_values.value(0);
-                    let (ty, consumed) =
-                        ch_core_rs::native::binary_value::read_binary_type_prefix(cell).unwrap();
+            let mut encoded = Vec::new();
+            encode_binary_value(&mut encoded, &json, chunk.column(0), row).unwrap();
+            let column = decode_binary_value(&json, &encoded).unwrap();
+            if n == 1 || n == 3 {
+                let body = structured_json(&column);
+                assert_eq!(body.shared_paths.value(0), b"mix");
+                let cell = body.shared_values.value(0);
+                if n == 1 {
+                    assert_heterogeneous_json_cell(cell);
+                } else {
+                    let (ty, consumed) = read_binary_type_prefix(cell).unwrap();
                     assert_eq!(
                         ty,
                         ChType::Array(Box::new(ChType::Dynamic {
@@ -306,9 +295,9 @@ fn assert_json_mixed_rows(batch: &ChunkedBatch) {
                         }))
                     );
                     assert_eq!(&cell[consumed..], [0]);
-                } else {
-                    assert_json_shared_int(&column, 0, "mix", if n == 2 { Some(13) } else { None });
                 }
+            } else {
+                assert_json_shared_int(&column, 0, "mix", if n == 2 { Some(13) } else { None });
             }
             n += 1;
         }

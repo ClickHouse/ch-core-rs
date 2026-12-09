@@ -19,12 +19,14 @@
 //!   plain inner column, not a dictionary.
 //! - SimpleAggregateFunction/geo/Geometry/Nested expand through
 //!   [`ChType::physical_delegate`], like every bulk dispatcher.
-//!
+//! - Dynamic: `SerializationDynamic::serializeBinary` writes a binary type
+//!   descriptor and one value, or a bare `Nothing` descriptor for NULL.
+//!   Decoded non-null values use one opaque SharedVariant child.
 //! - JSON: VarUInt path count, then path strings and row values. Declared
 //!   typed paths use their declared serializer. Other paths carry a binary type
 //!   descriptor and remain opaque cells in `StructuredJson::shared_values`.
 //!
-//! `Variant`, `Dynamic`, and `AggregateFunction` values report `Unsupported`.
+//! `Variant` and `AggregateFunction` values report `Unsupported`.
 //! JSON typed paths require supported single-value codecs. Untyped path cells
 //! may contain Dynamic or Variant values, which are framed without materializing
 //! their contents. Truncated payloads and trailing bytes after the
@@ -38,15 +40,16 @@ use std::io;
 
 use crate::bitmap::Bitmap;
 use crate::column::{
-    ArrayColumn, BoolColumn, Column, DecimalColumn, DynamicChild, FixedBinaryColumn, JsonBody,
-    JsonColumn, MapColumn, NothingColumn, PrimitiveColumn, QBitColumn, StructuredJson, TupleColumn,
-    Utf8Column,
+    dynamic_offsets_from_type_ids, ArrayColumn, BoolColumn, Column, DecimalColumn, DynamicChild,
+    DynamicColumn, FixedBinaryColumn, JsonBody, JsonColumn, MapColumn, NothingColumn,
+    PrimitiveColumn, QBitColumn, StructuredJson, TupleColumn, Utf8Column,
 };
 use crate::native::protocol::MAX_TYPE_DEPTH;
 use crate::native::type_binary::{
     check_type_construction, read_binary_type, write_binary_type, BinaryTypeError,
     MAX_BINARY_TYPE_COMPLEXITY,
 };
+use crate::native::type_parser::{is_valid_variant_alternative, resolves_to_nothing};
 use crate::native::varint::{write_varint, ByteReader};
 use crate::schema::{ChType, QBitElementType, GEOMETRY_EXPANSION_DEPTH};
 
@@ -315,7 +318,14 @@ enum ValueBuilder {
         fields: Vec<ValueBuilder>,
         rows: usize,
     },
+    Dynamic(Box<DynamicValueBuilder>),
     Json(Box<JsonValueBuilder>),
+}
+
+struct DynamicValueBuilder {
+    values: Utf8Column,
+    type_ids: Vec<u32>,
+    depth: usize,
 }
 
 struct JsonValueBuilder {
@@ -411,7 +421,14 @@ impl ValueBuilder {
             },
             // A LowCardinality single value carries no dictionary framing; the
             // decoded column is the plain inner column.
-            ChType::LowCardinality(inner) => Self::new(inner, depth + 1)?,
+            ChType::LowCardinality(inner) => {
+                if resolves_to_dynamic(inner) {
+                    return Err(BinaryValueError::Invalid(format!(
+                        "{ch_type} is not a valid type"
+                    )));
+                }
+                Self::new(inner, depth + 1)?
+            }
             ChType::Array(inner) => {
                 let elements = Self::new(inner, depth + 1)?;
                 Self::Array {
@@ -457,7 +474,12 @@ impl ValueBuilder {
                     path_order: Vec::new(),
                 }))
             }
-            ChType::Variant(_) | ChType::Dynamic { .. } | ChType::AggregateFunction { .. } => {
+            ChType::Dynamic { .. } => Self::Dynamic(Box::new(DynamicValueBuilder {
+                values: Utf8Column::new(vec![0], Vec::new()),
+                type_ids: Vec::new(),
+                depth,
+            })),
+            ChType::Variant(_) | ChType::AggregateFunction { .. } => {
                 return Err(BinaryValueError::Unsupported(ch_type.to_string()))
             }
             // physical_delegate expanded these above.
@@ -622,6 +644,18 @@ impl ValueBuilder {
                     field.append_value(reader, null_budget)?;
                 }
                 *rows += 1;
+            }
+            ValueBuilder::Dynamic(dynamic) => {
+                let start = reader.position();
+                let bytes = reader.remaining_slice();
+                let plan = read_dynamic_value_type(reader, dynamic.depth)?;
+                plan.skip(reader)?;
+                if matches!(plan, SkipPlan::TaggedNothing) {
+                    dynamic.type_ids.push(u32::MAX);
+                } else {
+                    append_utf8(&mut dynamic.values, &bytes[..reader.position() - start])?;
+                    dynamic.type_ids.push(0);
+                }
             }
             ValueBuilder::Json(json) => {
                 let JsonValueBuilder {
@@ -846,6 +880,10 @@ impl ValueBuilder {
                 }
                 push_end_offset(offsets, 0)?;
             }
+            ValueBuilder::Dynamic(dynamic) => {
+                null_budget.charge(1)?;
+                dynamic.type_ids.push(u32::MAX);
+            }
         }
         Ok(())
     }
@@ -960,6 +998,20 @@ impl ValueBuilder {
                 ));
                 Column::Map(MapColumn::new(offsets, entries))
             }
+            ValueBuilder::Dynamic(dynamic) => {
+                reject_validity(&validity, "Dynamic")?;
+                let DynamicValueBuilder {
+                    values, type_ids, ..
+                } = *dynamic;
+                let (offsets, _, null_count) = dynamic_offsets_from_type_ids(&type_ids, 1)
+                    .map_err(|err| BinaryValueError::Invalid(err.to_string()))?;
+                Column::Dynamic(DynamicColumn::from_parts(
+                    type_ids,
+                    offsets,
+                    vec![DynamicChild::Shared(values)],
+                    null_count,
+                ))
+            }
             ValueBuilder::Json(json) => {
                 let JsonValueBuilder {
                     typed,
@@ -1016,7 +1068,7 @@ fn append_utf8(column: &mut Utf8Column, bytes: &[u8]) -> Result<(), BinaryValueE
         .len()
         .checked_add(bytes.len())
         .and_then(|end| i32::try_from(end).ok())
-        .ok_or_else(|| BinaryValueError::Invalid("JSON data exceeds i32 offsets".into()))?;
+        .ok_or_else(|| BinaryValueError::Invalid("string data exceeds i32 offsets".into()))?;
     column.data.extend_from_slice(bytes);
     column.offsets.push(end);
     Ok(())
@@ -1030,10 +1082,25 @@ fn read_json_path<'a>(reader: &mut ByteReader<'a>) -> Result<&'a [u8], BinaryVal
 
 fn read_value_type(reader: &mut ByteReader, depth: usize) -> Result<SkipPlan, BinaryValueError> {
     let ty = read_binary_type(reader).map_err(type_error)?;
+    value_type_plan(ty, depth)
+}
+
+fn read_dynamic_value_type(
+    reader: &mut ByteReader,
+    depth: usize,
+) -> Result<SkipPlan, BinaryValueError> {
+    let ty = read_binary_type(reader).map_err(type_error)?;
+    if ty == ChType::Nothing {
+        return Ok(SkipPlan::TaggedNothing);
+    }
+    value_type_plan(ty, depth + 1)
+}
+
+fn value_type_plan(ty: ChType, depth: usize) -> Result<SkipPlan, BinaryValueError> {
     check_type(&ty, None, depth).ok_or_else(too_deep)?;
     if ty == ChType::Nothing {
         // Dynamic NULL has only its Nothing descriptor.
-        Ok(SkipPlan::Fixed(0))
+        Ok(SkipPlan::TaggedNothing)
     } else {
         SkipPlan::new(&ty, depth)
     }
@@ -1051,6 +1118,7 @@ thread_local! {
 /// every other value starts with a DataTypesBinaryEncoding descriptor.
 enum SkipPlan {
     Nothing,
+    TaggedNothing,
     Fixed(usize),
     String,
     Nullable(Box<SkipPlan>),
@@ -1208,6 +1276,7 @@ impl SkipPlan {
         #[cfg(test)]
         SKIP_STEPS.with(|steps| steps.set(steps.get() + 1));
         match self {
+            Self::TaggedNothing => {}
             Self::Nothing => {
                 return Err(BinaryValueError::Invalid("non-null Nothing value".into()))
             }
@@ -1263,7 +1332,7 @@ impl SkipPlan {
                     }
                 }
             }
-            Self::Dynamic { depth } => read_value_type(reader, depth + 1)?.skip(reader)?,
+            Self::Dynamic { depth } => read_dynamic_value_type(reader, *depth)?.skip(reader)?,
             Self::Variant(alternatives) => {
                 let discriminator = reader.read_u8()?;
                 if discriminator != u8::MAX {
@@ -1345,8 +1414,9 @@ pub fn write_binary_type_prefix(
 /// shared data. Nullable flags are for nested values, such as elements of
 /// `Array(Nullable(T))`.
 ///
-/// `Variant`, `Dynamic`, and `AggregateFunction` values are `Unsupported`,
-/// matching the decoder. Non-null `Nothing` values are `Invalid`. A row out of
+/// Dynamic writes a tagged value or a `Nothing` descriptor for NULL.
+/// `Variant` and `AggregateFunction` values are `Unsupported`, matching the
+/// decoder. Non-null `Nothing` values are `Invalid`. A row out of
 /// range or a column whose shape does not match `ch_type`, or a null row under a
 /// non-nullable type, is `Invalid`. The column is caller memory rather than
 /// wire input, but malformed buffers still return an error instead of panicking.
@@ -1427,6 +1497,7 @@ fn check_type(
         check.descriptor_nodes = check.descriptor_nodes.saturating_add(1);
         match ch_type {
             ChType::Nullable(inner) => {
+                check.matches &= !resolves_to_dynamic(inner);
                 ch_type = inner;
             }
             ChType::SimpleAggregateFunction { inner, .. } => {
@@ -1437,6 +1508,7 @@ fn check_type(
                 return Some(check);
             }
             ChType::LowCardinality(inner) => {
+                check.matches &= !resolves_to_dynamic(inner);
                 if let Some(Column::Dictionary(dict)) = column {
                     column = Some(dict.values.as_ref());
                 }
@@ -1590,7 +1662,9 @@ fn check_type(
                 return Some(check);
             }
             ChType::Dynamic { .. } => {
-                check.supported = false;
+                if let Some(column) = column {
+                    check.matches &= matches!(column, Column::Dynamic(_));
+                }
                 return Some(check);
             }
             _ => {
@@ -1605,6 +1679,20 @@ fn check_type(
         }
         depth += 1;
     }
+}
+
+/// Whether `ch_type` is `Dynamic` after `SimpleAggregateFunction` wrappers.
+/// Other aliases never expand to Dynamic. Chains past `MAX_TYPE_DEPTH` return
+/// false and are rejected by the depth walk.
+fn resolves_to_dynamic(mut ch_type: &ChType) -> bool {
+    for _ in 0..=MAX_TYPE_DEPTH {
+        match ch_type {
+            ChType::SimpleAggregateFunction { inner, .. } => ch_type = inner,
+            ChType::Dynamic { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Check descriptor depth without column shape or single-value coverage.
@@ -1833,7 +1921,7 @@ fn utf8_slice(column: &Utf8Column, row: usize) -> Result<&[u8], BinaryValueError
     column
         .data
         .get(start..end)
-        .ok_or_else(|| BinaryValueError::Invalid("invalid JSON string offsets".into()))
+        .ok_or_else(|| BinaryValueError::Invalid("invalid string offsets".into()))
 }
 
 fn write_string(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -1851,11 +1939,37 @@ fn write_shared_value(
     ty.skip(&mut reader)?;
     if reader.remaining() != 0 {
         return Err(BinaryValueError::Invalid(
-            "trailing JSON shared value bytes".into(),
+            "trailing shared value bytes".into(),
         ));
     }
     buf.extend_from_slice(cell);
     Ok(())
+}
+
+fn write_dynamic_child(
+    buf: &mut Vec<u8>,
+    child: &DynamicChild,
+    offset: usize,
+    depth: usize,
+) -> Result<(), BinaryValueError> {
+    match child {
+        DynamicChild::Typed { ch_type, values } => {
+            let check = check_type(ch_type, Some(values), depth).ok_or_else(too_deep)?;
+            check.check_descriptor_complexity()?;
+            if !check.matches {
+                return Err(mismatch(ch_type));
+            }
+            check_type_construction(ch_type).map_err(type_error)?;
+            if resolves_to_nothing(ch_type) || !is_valid_variant_alternative(ch_type) {
+                return Err(BinaryValueError::Invalid(format!(
+                    "{ch_type} cannot be a Dynamic child type"
+                )));
+            }
+            write_binary_type(buf, ch_type);
+            encode_value(buf, ch_type, values, offset, depth)
+        }
+        DynamicChild::Shared(values) => write_shared_value(buf, utf8_slice(values, offset)?, depth),
+    }
 }
 
 fn encode_json_value(
@@ -1935,21 +2049,7 @@ fn encode_json_value(
             .get(id as usize)
             .ok_or_else(|| BinaryValueError::Invalid("invalid JSON dynamic type id".into()))?;
         write_string(buf, path.as_bytes());
-        match child {
-            DynamicChild::Typed { ch_type, values } => {
-                let check = check_type(ch_type, Some(values), depth + 1).ok_or_else(too_deep)?;
-                check.check_descriptor_complexity()?;
-                if !check.matches {
-                    return Err(mismatch(ch_type));
-                }
-                check_type_construction(ch_type).map_err(type_error)?;
-                write_binary_type(buf, ch_type);
-                encode_value(buf, ch_type, values, offset, depth + 1)?;
-            }
-            DynamicChild::Shared(values) => {
-                write_shared_value(buf, utf8_slice(values, offset)?, depth + 1)?;
-            }
-        }
+        write_dynamic_child(buf, child, offset, depth + 1)?;
     }
     for index in start..end {
         let path = utf8_slice(&body.shared_paths, index)?;
@@ -2248,13 +2348,33 @@ fn encode_value(
         (ChType::Json { typed_paths, .. }, Column::Json(c)) => {
             encode_json_value(buf, typed_paths, c, row, depth)?;
         }
-        (
-            ChType::Variant(_)
-            | ChType::Dynamic { .. }
-            | ChType::AggregateFunction { .. }
-            | ChType::Geometry,
-            _,
-        ) => return Err(unsupported(ch_type)),
+        (ChType::Dynamic { .. }, Column::Dynamic(c)) => {
+            let id = *c
+                .type_ids
+                .get(row)
+                .ok_or_else(|| out_of_range(row, c.len()))?;
+            let offset = c
+                .offsets
+                .get(row)
+                .and_then(|offset| usize::try_from(*offset).ok())
+                .ok_or_else(|| BinaryValueError::Invalid("invalid Dynamic offset".into()))?;
+            if id == u32::MAX {
+                if offset >= c.null_count() {
+                    return Err(out_of_range(offset, c.null_count()));
+                }
+                write_binary_type(buf, &ChType::Nothing);
+            } else {
+                // The child writer validates the type before reading its buffers.
+                let child = c
+                    .children
+                    .get(id as usize)
+                    .ok_or_else(|| BinaryValueError::Invalid("invalid Dynamic type id".into()))?;
+                write_dynamic_child(buf, child, offset, depth + 1)?;
+            }
+        }
+        (ChType::Variant(_) | ChType::AggregateFunction { .. } | ChType::Geometry, _) => {
+            return Err(unsupported(ch_type))
+        }
         _ => return Err(mismatch(ch_type)),
     }
     Ok(())
@@ -2273,6 +2393,334 @@ mod tests {
         let mut buf = Vec::new();
         write_varint(&mut buf, value);
         buf
+    }
+
+    #[test]
+    fn array_of_dynamic_preserves_shared_cells_and_nulls() {
+        let ty = parse("Array(Dynamic)");
+        let mut int = vec![0x0a];
+        int.extend_from_slice(&13i64.to_le_bytes());
+        let mut array = vec![0x1e, 0x0a, 2];
+        array.extend_from_slice(&79i64.to_le_bytes());
+        array.extend_from_slice(&(-13i64).to_le_bytes());
+        let string = b"\x15\x06user_1";
+        let bytes = [&[5][..], &int, &[0], string, &array, &[0]].concat();
+        let column = decode_binary_value(&ty, &bytes).unwrap();
+        let Column::Array(values) = &column else {
+            panic!("expected Array")
+        };
+        assert_eq!(values.offsets, [0, 5]);
+        let Column::Dynamic(dynamic) = values.values.as_ref() else {
+            panic!("expected Dynamic")
+        };
+        assert_eq!(dynamic.type_ids, [0, u32::MAX, 0, 0, u32::MAX]);
+        assert_eq!(dynamic.offsets, [0, 0, 1, 2, 1]);
+        assert_eq!(dynamic.null_count(), 2);
+        let [DynamicChild::Shared(shared)] = dynamic.children.as_slice() else {
+            panic!("expected one SharedVariant child")
+        };
+        assert_eq!(shared.offsets, [0, 9, 17, 36]);
+        for (row, (name, expected)) in [
+            ("Int64", int.as_slice()),
+            ("String", string),
+            ("Array(Int64)", &array),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cell = shared.value(row);
+            assert_eq!(cell, expected);
+            let (runtime_ty, prefix_len) = read_binary_type_prefix(cell).unwrap();
+            assert_eq!(runtime_ty, parse(name));
+            let value = decode_binary_value(&runtime_ty, &cell[prefix_len..]).unwrap();
+            assert_eq!(encode_one(&runtime_ty, &value, 0), cell[prefix_len..]);
+        }
+        assert_eq!(encode_one(&ty, &column, 0), bytes);
+        for end in 0..bytes.len() {
+            assert!(
+                matches!(
+                    decode_binary_value(&ty, &bytes[..end]),
+                    Err(BinaryValueError::Invalid(_))
+                ),
+                "prefix length {end}"
+            );
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(matches!(
+            decode_binary_value(&ty, &trailing),
+            Err(BinaryValueError::Invalid(reason)) if reason.contains("trailing bytes")
+        ));
+    }
+
+    #[test]
+    fn dynamic_values_in_map_tuple_and_at_root() {
+        for (name, bytes, cell) in [
+            (
+                "Map(String, Dynamic)",
+                b"\x01\x01k\x15\x01x".as_slice(),
+                b"\x15\x01x".as_slice(),
+            ),
+            ("Tuple(Dynamic, String)", b"\x01\x0d\x01x", b"\x01\x0d"),
+            ("Dynamic(max_types=0)", b"\x15\x01x", b"\x15\x01x"),
+            ("Dynamic", b"\x00", b""),
+        ] {
+            let ty = parse(name);
+            let column = decode_binary_value(&ty, bytes).unwrap();
+            let dynamic = match &column {
+                Column::Map(map) => {
+                    let Column::Tuple(entries) = map.entries.as_ref() else {
+                        panic!("expected Map entries")
+                    };
+                    &entries.fields[1]
+                }
+                Column::Tuple(tuple) => &tuple.fields[0],
+                _ => &column,
+            };
+            let Column::Dynamic(dynamic) = dynamic else {
+                panic!("expected Dynamic")
+            };
+            let [DynamicChild::Shared(shared)] = dynamic.children.as_slice() else {
+                panic!("expected one SharedVariant child")
+            };
+            assert_eq!(shared.data, cell);
+            assert_eq!(
+                dynamic.type_ids,
+                [if cell.is_empty() { u32::MAX } else { 0 }]
+            );
+            assert_eq!(encode_one(&ty, &column, 0), bytes);
+        }
+    }
+
+    #[test]
+    fn json_typed_dynamic_path_defaults_to_intrinsic_null() {
+        let ty = parse("JSON(a Dynamic)");
+        let present = b"\x01\x01a\x01\x0d".as_slice();
+        let null = b"\x01\x01a\x00".as_slice();
+        for (bytes, encoded, id) in [
+            (present, present, 0),
+            (b"\x00".as_slice(), null, u32::MAX),
+            (null, null, u32::MAX),
+        ] {
+            let column = decode_binary_value(&ty, bytes).unwrap();
+            let Column::Json(json) = &column else {
+                panic!("expected JSON")
+            };
+            let JsonBody::Structured(body) = &json.body else {
+                panic!("expected structured JSON")
+            };
+            let Column::Dynamic(dynamic) = &body.typed[0].1 else {
+                panic!("expected Dynamic")
+            };
+            assert_eq!(dynamic.type_ids, [id]);
+            assert_eq!(dynamic.null_count(), usize::from(id == u32::MAX));
+            assert_eq!(encode_one(&ty, &column, 0), encoded);
+        }
+    }
+
+    #[test]
+    fn dynamic_encodes_typed_children_and_validates_shared_cells() {
+        let ty = parse("Dynamic");
+        let column = Column::Dynamic(
+            DynamicColumn::try_new(
+                &[0, u32::MAX],
+                vec![DynamicChild::Typed {
+                    ch_type: ChType::UInt8,
+                    values: Column::UInt8(PrimitiveColumn::new(vec![13])),
+                }],
+            )
+            .unwrap(),
+        );
+        assert_eq!(encode_one(&ty, &column, 0), [0x01, 13]);
+        assert_eq!(encode_one(&ty, &column, 1), [0x00]);
+        let mut buf = vec![0xaa];
+        assert!(matches!(
+            encode_binary_value(&mut buf, &ty, &column, 2),
+            Err(BinaryValueError::Invalid(_))
+        ));
+        assert_eq!(buf, [0xaa]);
+        for cell in [vec![0x15, 2, b'x'], vec![0x01, 13, 0]] {
+            let shared = DynamicChild::Shared(Utf8Column::new(vec![0, 3], cell));
+            let column = Column::Dynamic(DynamicColumn::try_new(&[0], vec![shared]).unwrap());
+            assert!(matches!(
+                encode_binary_value(&mut buf, &ty, &column, 0),
+                Err(BinaryValueError::Invalid(_))
+            ));
+            assert_eq!(buf, [0xaa]);
+        }
+    }
+
+    #[test]
+    fn nullable_dynamic_is_invalid() {
+        let ty = parse("Dynamic");
+        let nullable = ChType::Nullable(Box::new(ty.clone()));
+        assert!(crate::native::type_parser::parse_ch_type("Nullable(Dynamic)").is_none());
+        for bytes in [b"\x00\x00".as_slice(), b"\x01"] {
+            assert!(matches!(
+                decode_binary_value(&nullable, bytes),
+                Err(BinaryValueError::Invalid(_))
+            ));
+        }
+        let column = decode_binary_value(&ty, &[0]).unwrap();
+        assert!(matches!(
+            encode_binary_value(&mut Vec::new(), &nullable, &column, 0),
+            Err(BinaryValueError::Invalid(_))
+        ));
+        let low_cardinality = ChType::LowCardinality(Box::new(ty));
+        let nullable_low_cardinality = ChType::Nullable(Box::new(low_cardinality.clone()));
+        let dictionary = Column::Dictionary(crate::column::DictionaryColumn::new(
+            vec![0],
+            column.clone(),
+        ));
+        for wrapped in [&low_cardinality, &nullable_low_cardinality] {
+            for bytes in [b"\x00".as_slice(), b"\x00\x00"] {
+                assert!(matches!(
+                    decode_binary_value(wrapped, bytes),
+                    Err(BinaryValueError::Invalid(_))
+                ));
+            }
+            for value in [&column, &dictionary] {
+                let mut buf = vec![0xaa];
+                assert!(matches!(
+                    encode_binary_value(&mut buf, wrapped, value, 0),
+                    Err(BinaryValueError::Invalid(_))
+                ));
+                assert_eq!(buf, [0xaa]);
+            }
+        }
+    }
+
+    #[test]
+    fn deep_alias_chain_under_dynamic_wrappers_hits_the_depth_limit() {
+        let column = decode_binary_value(&parse("Dynamic"), &[0]).unwrap();
+        for wrap in [
+            ChType::Nullable as fn(Box<ChType>) -> ChType,
+            ChType::LowCardinality,
+        ] {
+            let mut inner = parse("Dynamic");
+            for _ in 0..1_000_000 {
+                inner = ChType::SimpleAggregateFunction {
+                    func: "anyLast".into(),
+                    inner: Box::new(inner),
+                };
+            }
+            let ch_type = wrap(Box::new(inner));
+            let decoded = decode_binary_value(&ch_type, &[0]);
+            let mut buf = vec![0xaa];
+            let encoded = encode_binary_value(&mut buf, &ch_type, &column, 0);
+            std::mem::forget(ch_type);
+            for result in [decoded.map(|_| ()), encoded] {
+                assert!(matches!(result, Err(BinaryValueError::Invalid(reason))
+                    if reason == format!("nesting exceeds {MAX_TYPE_DEPTH}")));
+            }
+            assert_eq!(buf, [0xaa]);
+        }
+    }
+
+    #[test]
+    fn dynamic_typed_child_must_be_a_variant_alternative() {
+        let inner = decode_binary_value(&parse("Dynamic"), b"\x15\x01x").unwrap();
+        for (ch_type, values) in [
+            (parse("Dynamic"), inner),
+            (
+                parse("Nullable(Int32)"),
+                Column::Int32(PrimitiveColumn::new(vec![13])),
+            ),
+            (
+                parse("LowCardinality(Nullable(String))"),
+                Column::Utf8(Utf8Column::new(vec![0, 6], b"user_1".to_vec())),
+            ),
+            (ChType::Nothing, Column::Nothing(NothingColumn::new(1))),
+        ] {
+            let column = Column::Dynamic(
+                DynamicColumn::try_new(&[0], vec![DynamicChild::Typed { ch_type, values }])
+                    .unwrap(),
+            );
+            let mut buf = vec![0xaa];
+            assert!(matches!(
+                encode_binary_value(&mut buf, &parse("Dynamic"), &column, 0),
+                Err(BinaryValueError::Invalid(reason)) if reason.contains("Dynamic child type")
+            ));
+            assert_eq!(buf, [0xaa]);
+        }
+    }
+
+    #[test]
+    fn dynamic_typed_child_checks_shape_before_child_length() {
+        let mut values = Column::Int32(PrimitiveColumn::new(vec![13]));
+        for _ in 0..100_000 {
+            values = Column::QBit(QBitColumn::new(values, 1));
+        }
+        let column = Column::Dynamic(DynamicColumn {
+            type_ids: vec![0],
+            offsets: vec![0],
+            children: vec![DynamicChild::Typed {
+                ch_type: ChType::Int32,
+                values,
+            }],
+            nulls: NothingColumn::new(0),
+        });
+        let mut buf = vec![0xaa];
+        let result = encode_binary_value(&mut buf, &parse("Dynamic"), &column, 0);
+        let Column::Dynamic(mut dynamic) = column else {
+            unreachable!()
+        };
+        let DynamicChild::Typed { mut values, .. } = dynamic.children.pop().unwrap() else {
+            unreachable!()
+        };
+        while let Column::QBit(qbit) = values {
+            values = *qbit.values;
+        }
+        assert!(matches!(result, Err(BinaryValueError::Invalid(_))));
+        assert_eq!(buf, [0xaa]);
+    }
+
+    #[test]
+    fn dynamic_embedded_descriptor_shares_the_depth_limit() {
+        let mut ty = parse("Dynamic");
+        for _ in 0..MAX_TYPE_DEPTH - 1 {
+            ty = ChType::Array(Box::new(ty));
+        }
+        let mut bytes = vec![1; MAX_TYPE_DEPTH - 1];
+        bytes.extend_from_slice(&[0x01, 13]);
+        let column = decode_binary_value(&ty, &bytes).unwrap();
+        assert_eq!(encode_one(&ty, &column, 0), bytes);
+
+        let embedded_too_deep = [&bytes[..MAX_TYPE_DEPTH - 1], &[0x1e, 0x01, 0]].concat();
+        assert!(matches!(
+            decode_binary_value(&ty, &embedded_too_deep),
+            Err(BinaryValueError::Invalid(reason)) if reason.contains("nesting exceeds")
+        ));
+
+        let at_limit = ChType::Array(Box::new(ty));
+        let mut empty_at_leaf = vec![1; MAX_TYPE_DEPTH - 1];
+        empty_at_leaf.push(0);
+        let column = decode_binary_value(&at_limit, &empty_at_leaf).unwrap();
+        assert_eq!(encode_one(&at_limit, &column, 0), empty_at_leaf);
+        let mut null_at_leaf = vec![1; MAX_TYPE_DEPTH];
+        null_at_leaf.push(0);
+        let column = decode_binary_value(&at_limit, &null_at_leaf).unwrap();
+        assert_eq!(encode_one(&at_limit, &column, 0), null_at_leaf);
+        let past_limit = ChType::Array(Box::new(at_limit));
+        assert!(matches!(
+            decode_binary_value(&past_limit, &empty_at_leaf),
+            Err(BinaryValueError::Invalid(reason)) if reason.contains("nesting exceeds")
+        ));
+    }
+
+    #[test]
+    fn missing_dynamic_path_at_depth_limit_encodes_as_null() {
+        let mut ty = parse("JSON(a Dynamic)");
+        for _ in 1..MAX_TYPE_DEPTH {
+            ty = ChType::Array(Box::new(ty));
+        }
+        let mut bytes = vec![1; MAX_TYPE_DEPTH - 1];
+        bytes.push(0);
+        let column = decode_binary_value(&ty, &bytes).unwrap();
+        bytes.pop();
+        bytes.extend_from_slice(b"\x01\x01a\x00");
+        assert_eq!(encode_one(&ty, &column, 0), bytes);
+        assert_eq!(decode_binary_value(&ty, &bytes).unwrap(), column);
     }
 
     #[test]
@@ -3649,7 +4097,7 @@ mod tests {
             Err(BinaryValueError::Unsupported(_))
         ));
         assert!(matches!(
-            decode_binary_value(&parse("Dynamic"), &[0x00]),
+            decode_binary_value(&parse("Array(Variant(String, UInt64))"), &[0x00]),
             Err(BinaryValueError::Unsupported(_))
         ));
         // A Nothing VALUE is unrepresentable even though Array(Nothing) with a
@@ -4538,7 +4986,7 @@ mod tests {
         check(&parse("LowCardinality(String)"), &bad_index, 0, false);
         // Types with no single-value encoding, as on the decode side.
         check(&parse("Variant(String, UInt64)"), &ints, 0, true);
-        check(&parse("Dynamic"), &ints, 0, true);
+        check(&parse("Dynamic"), &ints, 0, false);
         check(
             &ChType::Nothing,
             &Column::Nothing(NothingColumn::new(1)),

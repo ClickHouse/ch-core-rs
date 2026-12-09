@@ -7,6 +7,9 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- `decode_binary_value` and `encode_binary_value` support `Dynamic` in shared
+  cells, including `Array(Dynamic)` and declared JSON paths.
+
 ## v0.3.3
 
 - `ch-tcp-proto`: `finish_insert` can queue the INSERT terminator before

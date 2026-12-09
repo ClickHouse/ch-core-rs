@@ -2488,8 +2488,18 @@ one-row column, and `write_binary_type_prefix` plus `encode_binary_value` write
 one row of a column back as a blob, so a caller can build the SharedVariant
 child or JSON shared data that `encode_block` takes. The encode side covers the
 same types as the decode side and uses the server's single-value layout.
-This includes JSON at the root or nested in supported containers. Single-value
-JSON decodes into the same structured column model as bulk JSON: declared typed
+This includes Dynamic and JSON at the root or nested in supported containers.
+A single Dynamic value carries a descriptor and one payload. A bare `Nothing`
+descriptor denotes NULL. The decoded column uses one SharedVariant child for
+all non-null values, and an empty SharedVariant child when every row is NULL.
+The writer accepts SharedVariant and typed children and uses the same layout
+for any `max_types`. A typed child must be a legal Variant alternative, the same
+rule `encode_block` applies, so `Nothing`, `Nullable`,
+`LowCardinality(Nullable)`, `Variant`, and `Dynamic` children are `Invalid`.
+`Nullable(Dynamic)` and `LowCardinality(Dynamic)` are `Invalid` in both
+directions, including behind a dictionary column. The depth budget includes runtime descriptors, while the
+intrinsic NULL marker fits at the last allowed Dynamic depth. Single-value
+JSON decodes into the same structured column model as bulk JSON. Declared typed
 paths keep their child columns, while all other paths use tagged shared-data
 buffers. It does not infer a separate Dynamic child for each discovered path.
 JSON path order may differ because the server iterates unordered maps.
@@ -2744,12 +2754,14 @@ compared as raw bytes and duplicates are rejected. Untyped path bytes are
 preserved without UTF-8 validation, like bulk shared paths.
 `encode_binary_value` accepts structured JSON
 from either this helper or bulk decoding. Typed paths require supported
-single-value codecs, so a declared Variant, Dynamic, or AggregateFunction typed
-path still returns `BinaryValueError::Unsupported`. Untyped paths can retain
-Variant and Dynamic payloads as opaque tagged cells. When encoding a
-bulk-decoded JSON column, only the selected row's runtime values need codecs.
+single-value codecs, so a declared Variant or AggregateFunction typed path
+still returns `BinaryValueError::Unsupported`. A missing declared Dynamic path
+defaults to intrinsic NULL and is written as a `Nothing` descriptor. Untyped
+paths can retain Variant and Dynamic payloads as opaque tagged cells. When
+encoding a bulk-decoded JSON column, only the selected row's runtime values
+need codecs.
 An unrelated row's unsupported child does not prevent encoding. A selected
-runtime value that reaches a Dynamic or Variant leaf still returns
+runtime value that reaches a Variant leaf still returns
 `Unsupported`, including such leaves inside nonempty containers. Empty
 containers do not visit their leaves and can encode.
 A preexisting shared path
@@ -2760,8 +2772,8 @@ as a tagged Dynamic NULL, including inside Array(Dynamic). Arrays and maps
 with a Nothing element, key, or value type must be empty. Nullable(Nothing)
 must carry a null flag.
 Non-null Nothing values return `BinaryValueError::Invalid` in both helpers.
-Runtime child descriptors written by the JSON helper use the same 2001-node
-complexity limit as the descriptor reader.
+Runtime child descriptors written by the single-value helpers use the same
+2001-node complexity limit as the descriptor reader.
 Missing typed paths and zero-width default nodes consume units from the
 per-value materialization budget, even when they allocate no data bytes.
 Opaque values are framed with a plan compiled once per binary descriptor.

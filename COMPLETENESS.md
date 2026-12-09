@@ -69,6 +69,9 @@ default; the user may override it.
   retain their declared columns, and other paths retain tagged shared cells.
   Real-server regressions at `v26.8.1.2041-lts` cover revisions 0, 54460 and
   54485. Bulk Dynamic and JSON shared buffers stay opaque.
+- **Dynamic shared-cell checkpoint, 2026-12-08:** the single-value binary
+  helpers handle Dynamic inside containers and declared JSON paths. Decoded
+  Dynamic values use a single SharedVariant child and intrinsic NULL.
 - **AggregateFunction checkpoint:** decode, encode, streaming, Arrow LargeBinary
   export, real-server fixtures, and live INSERT coverage are complete for exact
   base `count` with zero or one argument, canonical
@@ -658,8 +661,9 @@ where the across-release churn lives.
       Array/Tuple/Map/Variant/Dynamic and as its own typed path (nested), bounded
       by `MAX_TYPE_DEPTH`. The single-value binary helpers also decode and
       encode JSON inside shared cells, preserving typed children and retaining
-      other paths as tagged shared values. Arrow export is a struct of the
-      typed paths, the
+      other paths as tagged shared values. A typed Dynamic path uses a
+      SharedVariant child and defaults to intrinsic NULL. Arrow export is a
+      struct of the typed paths, the
       result-wide dynamic-path Dense Unions, and a `_shared_data` LargeList of
       `{paths utf8, values binary}`, with a Text body exporting as utf8; binary
       type descriptor tag 0x30. Legacy `Object('json')` is not registered at the
