@@ -3202,7 +3202,16 @@ one valid wire form, and encode commits to these:
   dense alternative body in `ChType::Variant` order. Encode requires distinct,
   legal alternatives and uses the supplied order without checking or changing
   it. The caller must match the server's header order. Use `parse_wire_type`
-  with the server's insert schema text to get that order. The input must use
+  with the server's insert schema text to get that order. `ch-tcp-proto`
+  `Connection::insert_data` rejects a block whose Variant has the same members
+  as the InsertSchema column in a different order. It walks both types by
+  column position, including JSON typed paths, and checks only Variant nodes.
+  Members match regardless of nested Variant order. When the schema has a
+  Variant column, the check reads the block headers in a second pass. A different member set, a
+  Variant against another type, and the Dynamic-to-String swap are left to
+  the server. Blocks queued before InsertSchema and Dynamic member order are
+  not checked. A client-built Variant with a different member set still
+  relies on the caller's order. The input must use
   the exact flat or nested Arrow routing layout derived by `VariantColumn::try_new`; validation
   checks every type id, occurrence offset, child length, and NULL child before
   writing. Alternative state suffixes are traversed in the same order after the

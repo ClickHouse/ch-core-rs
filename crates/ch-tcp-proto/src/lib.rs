@@ -9,8 +9,11 @@ use ch_core_rs::compression::{
     decompress_frame_into, frame_header, write_lz4_frame, ChecksumMode, CompressionError,
     FrameHeader,
 };
-use ch_core_rs::native::decode::{DecodeError, DecodeOptions};
+use ch_core_rs::native::decode::{
+    native_header_columns, parse_wire_type, DecodeError, DecodeOptions,
+};
 use ch_core_rs::native::stream_decoder::{BlockBoundary, BlockScanner};
+use ch_core_rs::schema::ChType;
 
 /// The highest TCP protocol revision this crate declares.
 pub const ENGINE_REVISION: u64 = 54_460;
@@ -1007,6 +1010,18 @@ pub enum InsertBlockError {
         /// Maximum outbound Native block length.
         limit: usize,
     },
+    /// A Variant has the same members as the InsertSchema column in a
+    /// different order. The server would read its bodies under the wrong
+    /// discriminators.
+    #[non_exhaustive]
+    VariantOrderMismatch {
+        /// Column name from the block.
+        column: String,
+        /// Column type from the block.
+        block_type: String,
+        /// Column type text from the InsertSchema.
+        schema_type: String,
+    },
 }
 
 impl fmt::Display for InsertBlockError {
@@ -1024,6 +1039,14 @@ impl fmt::Display for InsertBlockError {
             Self::TooLarge { len, limit } => write!(
                 formatter,
                 "block length {len} exceeds the {limit} byte limit"
+            ),
+            Self::VariantOrderMismatch {
+                column,
+                block_type,
+                schema_type,
+            } => write!(
+                formatter,
+                "column {column:?} has Variant members in a different order than the InsertSchema: {block_type} vs {schema_type}"
             ),
         }
     }
@@ -1054,6 +1077,22 @@ impl PartialEq for InsertBlockError {
                     limit: right_limit,
                 },
             ) => left_len == right_len && left_limit == right_limit,
+            (
+                Self::VariantOrderMismatch {
+                    column: left_column,
+                    block_type: left_block,
+                    schema_type: left_schema,
+                },
+                Self::VariantOrderMismatch {
+                    column: right_column,
+                    block_type: right_block,
+                    schema_type: right_schema,
+                },
+            ) => {
+                left_column == right_column
+                    && left_block == right_block
+                    && left_schema == right_schema
+            }
             _ => false,
         }
     }
@@ -1133,6 +1172,9 @@ pub struct Connection {
     active_query_early_insert_data: bool,
     /// Whether the INSERT terminator was queued before the sample block.
     active_query_early_insert_finish: bool,
+    /// InsertSchema types and raw text of the columns that contain a
+    /// Variant, by position. `None` when no column contains one.
+    insert_variant_schema: Option<Vec<Option<(String, ChType)>>>,
     /// The error that moved the engine to `Failed(Protocol)`, returned again
     /// by `finish`.
     protocol_error: Option<ProtocolError>,
@@ -1242,6 +1284,7 @@ impl Connection {
             active_query_compression: false,
             active_query_early_insert_data: false,
             active_query_early_insert_finish: false,
+            insert_variant_schema: None,
             protocol_error: None,
             finish_result: None,
             input_limit: INPUT_LIMIT,
@@ -1566,6 +1609,7 @@ impl Connection {
         self.active_query_compression = self.compression;
         self.active_query_early_insert_data = false;
         self.active_query_early_insert_finish = false;
+        self.insert_variant_schema = None;
         self.state = next_state;
         Ok(())
     }
@@ -1596,6 +1640,13 @@ impl Connection {
     /// - [`ProtocolError::InvalidInsertBlock`] if the payload is oversized,
     ///   malformed, truncated, concatenated, or has no columns; the
     ///   [`InsertBlockError`] says which.
+    ///   After InsertSchema, a block column whose Variant has the schema
+    ///   column's members in a different order fails with
+    ///   [`InsertBlockError::VariantOrderMismatch`]. This applies at any
+    ///   depth, including JSON typed paths. Other type differences are left
+    ///   to the server. Blocks queued before InsertSchema and Dynamic member
+    ///   order are not checked. When the schema has a Variant column, the
+    ///   check reads the block headers in a second pass over the block.
     /// - [`ProtocolError::InsertOutputAllocationFailed`] if the Data packet
     ///   cannot be reserved in the output queue.
     /// - [`ProtocolError::Compression`] if LZ4 framing fails.
@@ -1671,6 +1722,9 @@ impl Connection {
             return Err(ProtocolError::InvalidInsertBlock(
                 InsertBlockError::NoColumns,
             ));
+        }
+        if let Some(schema) = &self.insert_variant_schema {
+            check_variant_order(native_block, revision, schema)?;
         }
 
         let additional = if self.active_query_compression {
@@ -2124,6 +2178,10 @@ impl Connection {
                             } else {
                                 State::Inserting
                             };
+                            self.insert_variant_schema = insert_variant_schema(
+                                &completed.native,
+                                self.effective_revision.unwrap_or(ENGINE_REVISION),
+                            );
                             self.queue_event(
                                 Event::InsertSchema(completed.native),
                                 Some(next_state),
@@ -2819,9 +2877,168 @@ fn extend_bounded(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
 }
 
 fn native_scanner(revision: u64) -> BlockScanner {
+    BlockScanner::new(decode_options(revision))
+}
+
+fn decode_options(revision: u64) -> DecodeOptions {
     let mut options = DecodeOptions::default();
     options.protocol_revision = revision;
-    BlockScanner::new(options)
+    options
+}
+
+/// Parse the InsertSchema columns that contain a Variant, by position.
+/// Returns `None` when no column contains one.
+fn insert_variant_schema(schema: &[u8], revision: u64) -> Option<Vec<Option<(String, ChType)>>> {
+    let columns: Vec<_> = native_header_columns(schema, &decode_options(revision))
+        .ok()?
+        .into_iter()
+        .map(|(_, type_name)| {
+            parse_wire_type(&type_name)
+                .filter(contains_variant)
+                .map(|ch_type| (type_name, ch_type))
+        })
+        .collect();
+    columns.iter().any(Option::is_some).then_some(columns)
+}
+
+fn contains_variant(ch_type: &ChType) -> bool {
+    match ch_type {
+        ChType::Variant(_) => true,
+        ChType::Nullable(inner)
+        | ChType::LowCardinality(inner)
+        | ChType::Array(inner)
+        | ChType::SimpleAggregateFunction { inner, .. } => contains_variant(inner),
+        ChType::Map(key, value) => contains_variant(key) || contains_variant(value),
+        ChType::Tuple(elements) => elements.iter().any(|(_, ty)| contains_variant(ty)),
+        ChType::Nested(fields) => fields.iter().any(|(_, ty)| contains_variant(ty)),
+        ChType::Json { typed_paths, .. } => typed_paths.iter().any(|(_, ty)| contains_variant(ty)),
+        _ => false,
+    }
+}
+
+/// Reject a block column whose Variant reorders the InsertSchema members.
+/// Every other type difference is left to the server.
+fn check_variant_order(
+    block: &[u8],
+    revision: u64,
+    schema: &[Option<(String, ChType)>],
+) -> Result<(), ProtocolError> {
+    let columns = native_header_columns(block, &decode_options(revision)).map_err(|error| {
+        ProtocolError::InvalidInsertBlock(InsertBlockError::Decode(Arc::new(error)))
+    })?;
+    for ((column, type_name), schema) in columns.into_iter().zip(schema) {
+        let Some((schema_type_name, schema_type)) = schema else {
+            continue;
+        };
+        let Some(block_type) = parse_wire_type(&type_name) else {
+            continue;
+        };
+        if variant_reordered(&block_type, schema_type) {
+            return Err(ProtocolError::InvalidInsertBlock(
+                InsertBlockError::VariantOrderMismatch {
+                    column,
+                    block_type: type_name,
+                    schema_type: schema_type_name.clone(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `block` has a Variant whose members match the `schema` Variant
+/// at the same position in a different order.
+fn variant_reordered(block: &ChType, schema: &ChType) -> bool {
+    match (block, schema) {
+        (ChType::Variant(left), ChType::Variant(right)) => {
+            left != right && same_members(left, right)
+        }
+        (ChType::Nullable(left), ChType::Nullable(right))
+        | (ChType::LowCardinality(left), ChType::LowCardinality(right))
+        | (ChType::Array(left), ChType::Array(right))
+        | (
+            ChType::SimpleAggregateFunction { inner: left, .. },
+            ChType::SimpleAggregateFunction { inner: right, .. },
+        ) => variant_reordered(left, right),
+        (ChType::Map(left_key, left_value), ChType::Map(right_key, right_value)) => {
+            variant_reordered(left_key, right_key) || variant_reordered(left_value, right_value)
+        }
+        (ChType::Tuple(left), ChType::Tuple(right)) => left
+            .iter()
+            .zip(right)
+            .any(|((_, left), (_, right))| variant_reordered(left, right)),
+        (ChType::Nested(left), ChType::Nested(right)) => left
+            .iter()
+            .zip(right)
+            .any(|((_, left), (_, right))| variant_reordered(left, right)),
+        (
+            ChType::Json {
+                typed_paths: left, ..
+            },
+            ChType::Json {
+                typed_paths: right, ..
+            },
+        ) => left.iter().any(|(path, left)| {
+            right
+                .iter()
+                .find(|(other, _)| other == path)
+                .is_some_and(|(_, right)| variant_reordered(left, right))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether two Variant member lists hold the same types, ignoring Variant
+/// member order at every depth.
+fn same_members(left: &[ChType], right: &[ChType]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|member| {
+            right
+                .iter()
+                .any(|other| same_ignoring_variant_order(member, other))
+        })
+}
+
+fn same_ignoring_variant_order(left: &ChType, right: &ChType) -> bool {
+    match (left, right) {
+        (ChType::Variant(left), ChType::Variant(right)) => same_members(left, right),
+        (ChType::Nullable(left), ChType::Nullable(right))
+        | (ChType::LowCardinality(left), ChType::LowCardinality(right))
+        | (ChType::Array(left), ChType::Array(right)) => same_ignoring_variant_order(left, right),
+        (
+            ChType::SimpleAggregateFunction {
+                func: left_func,
+                inner: left,
+            },
+            ChType::SimpleAggregateFunction {
+                func: right_func,
+                inner: right,
+            },
+        ) => left_func == right_func && same_ignoring_variant_order(left, right),
+        (ChType::Map(left_key, left_value), ChType::Map(right_key, right_value)) => {
+            same_ignoring_variant_order(left_key, right_key)
+                && same_ignoring_variant_order(left_value, right_value)
+        }
+        (ChType::Tuple(left), ChType::Tuple(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((left_name, left), (right_name, right))| {
+                        left_name == right_name && same_ignoring_variant_order(left, right)
+                    })
+        }
+        (ChType::Nested(left), ChType::Nested(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((left_name, left), (right_name, right))| {
+                        left_name == right_name && same_ignoring_variant_order(left, right)
+                    })
+        }
+        _ => left == right,
+    }
 }
 
 fn parse_progress(cursor: &mut Cursor<'_>) -> ParseResult<Progress> {
