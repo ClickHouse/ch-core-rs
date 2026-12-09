@@ -1501,6 +1501,68 @@ fn inserting_engine() -> Connection {
     engine
 }
 
+#[test]
+fn variant_wire_order_survives_insert_schema_upload_and_query_results() {
+    use ch_core_rs::native::decode::{decode_all_bytes, native_header_columns, parse_wire_type};
+    use ch_core_rs::native::encode::{encode_block, EncodeOptions};
+
+    for name in [
+        "Variant(Tuple(a UInt8), Tuple(values UInt8))",
+        "Variant(Tuple(`values` UInt8), Tuple(a UInt8))",
+    ] {
+        let block = |rows: u8| {
+            let mut bytes = framed_int64_block(&[]);
+            bytes.truncate(8);
+            bytes.extend_from_slice(&[1, rows]);
+            put_string(&mut bytes, "v");
+            put_string(&mut bytes, name);
+            bytes.push(0);
+            if rows != 0 {
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+                bytes.extend_from_slice(&[1, 0, 13, 79]);
+            }
+            bytes
+        };
+        let schema = block(0);
+        let input = block(2);
+
+        let mut engine = ready_engine();
+        engine
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        let _ = engine.take_output();
+        engine.feed(&data_packet(&schema)).unwrap();
+        assert_eq!(events(&mut engine), [Event::InsertSchema(schema.clone())]);
+
+        let mut decode_options = DecodeOptions::default();
+        decode_options.protocol_revision = ENGINE_REVISION;
+        let raw = native_header_columns(&schema, &decode_options).unwrap();
+        let decoded = decode_all_bytes(&input, &decode_options).unwrap();
+        let mut batch = decoded.chunks[0].as_ref().clone();
+        batch.schema.fields[0].ch_type = parse_wire_type(&raw[0].1).unwrap();
+        let mut encode_options = EncodeOptions::default();
+        encode_options.protocol_revision = ENGINE_REVISION;
+        let upload = encode_block(&batch, &encode_options).unwrap();
+        engine.insert_data(&upload).unwrap();
+        let output = engine.take_output();
+        assert_eq!(&output[..2], &[CLIENT_PACKET_DATA as u8, 0]);
+        assert_eq!(&output[2..], upload);
+
+        let mut engine = ready_engine();
+        engine.query(Query::new("SELECT v FROM items")).unwrap();
+        for (packet, event) in [
+            (SERVER_PACKET_DATA, Event::Data(input.clone())),
+            (SERVER_PACKET_TOTALS, Event::Totals(input.clone())),
+            (SERVER_PACKET_EXTREMES, Event::Extremes(input.clone())),
+        ] {
+            let mut bytes = data_packet(&input);
+            bytes[0] = packet as u8;
+            engine.feed(&bytes).unwrap();
+            assert_eq!(events(&mut engine), [event]);
+        }
+    }
+}
+
 fn compressed_inserting_engine() -> Connection {
     let mut engine = ready_engine().with_compression(true);
     engine

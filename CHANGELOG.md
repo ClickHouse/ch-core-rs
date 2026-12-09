@@ -7,6 +7,19 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- Preserve the server's Variant discriminator order in Native and TCP blocks,
+  including Dynamic V1/V2 type tables and binary type descriptors. Add
+  `parse_wire_type` for insert schemas and `native_header_columns` for exact
+  textual header names.
+- `parse_wire_type` and `parse_ch_type` can return different `ChType` orders
+  for Variants with keyword Tuple fields.
+- Native encode uses the supplied Variant member order and Dynamic typed child
+  order without checking or reordering them. Callers must match the target
+  server header order, for example by using `parse_wire_type` on the insert
+  schema.
+- Binary Variant descriptors with more than 255 alternatives fail before
+  decoding the alternatives.
+
 ## v0.3.4
 
 - `decode_binary_value` and `encode_binary_value` support `Dynamic` in shared

@@ -33,6 +33,28 @@ fn direct_dynamic_batch() -> ColBatch {
     )
 }
 
+#[test]
+fn dynamic_encode_preserves_supplied_typed_order() {
+    let shared = shared_blob_string(b"x");
+    let children = vec![
+        DynamicChild::Typed {
+            ch_type: ChType::Int8,
+            values: Column::Int8(PrimitiveColumn::new(vec![13])),
+        },
+        DynamicChild::Typed {
+            ch_type: ChType::Date,
+            values: Column::Date(PrimitiveColumn::new(vec![79])),
+        },
+        DynamicChild::Shared(utf8_column(&[&shared])),
+    ];
+    let mut batch = direct_dynamic_batch();
+    batch.columns[0] =
+        Column::Dynamic(DynamicColumn::try_new(&[0, 1, 2, u32::MAX], children).unwrap());
+    let bytes = encode_block(&batch, &EncodeOptions::default()).unwrap();
+    let decoded = decode_all_bytes(&bytes, &DecodeOptions::default()).unwrap();
+    assert_eq!(decoded.chunks[0].columns, batch.columns);
+}
+
 fn flattened_dynamic_batch() -> ColBatch {
     let children = vec![
         DynamicChild::Typed {

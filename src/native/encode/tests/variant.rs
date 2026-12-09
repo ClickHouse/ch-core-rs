@@ -18,6 +18,56 @@ fn variant_batch() -> ColBatch {
     )
 }
 
+#[test]
+fn variant_encode_preserves_supplied_order() {
+    use crate::native::varint::ByteReader;
+
+    let mut batch = variant_batch();
+    batch.schema.fields[0].ch_type = ChType::Variant(vec![ChType::UInt64, ChType::String]);
+    let variants = vec![
+        Column::UInt64(PrimitiveColumn::new(vec![13])),
+        Column::Utf8(utf8_column(&[b"user_1", b"x"])),
+    ];
+    batch.columns[0] =
+        Column::Variant(VariantColumn::try_new(&[u8::MAX, 1, 0, 1], variants).unwrap());
+    let bytes = encode_block(&batch, &EncodeOptions::default()).unwrap();
+    let mut reader = ByteReader::new(&bytes);
+    assert_eq!(reader.read_varint().unwrap(), 1);
+    assert_eq!(reader.read_varint().unwrap(), 4);
+    assert_eq!(reader.read_varint_string().unwrap(), "v");
+    assert_eq!(
+        reader.read_varint_string().unwrap(),
+        "Variant(UInt64, String)"
+    );
+}
+
+#[test]
+fn variant_encode_rejects_duplicates_as_unsupported() {
+    let mut batch = variant_batch();
+    for (alternative, child) in [
+        (
+            ChType::UInt64,
+            Column::UInt64(PrimitiveColumn::new(vec![13])),
+        ),
+        (
+            parse_ch_type("Tuple(`values` UInt8)").unwrap(),
+            Column::Tuple(TupleColumn::new(
+                vec![Column::UInt8(PrimitiveColumn::new(vec![13]))],
+                1,
+            )),
+        ),
+    ] {
+        batch.schema.fields[0].ch_type = ChType::Variant(vec![alternative.clone(), alternative]);
+        batch.columns[0] =
+            Column::Variant(VariantColumn::try_new(&[0, 1], vec![child.clone(), child]).unwrap());
+        batch.num_rows = 2;
+        assert!(matches!(
+            encode_block(&batch, &EncodeOptions::default()),
+            Err(EncodeError::UnsupportedType { .. })
+        ));
+    }
+}
+
 fn geometry_child(kind: GeoKind, present: bool, seed: f64) -> Column {
     let len = usize::from(present);
     let point = Column::Tuple(TupleColumn::new(

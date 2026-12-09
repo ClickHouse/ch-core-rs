@@ -269,9 +269,7 @@ fn write_block_into(
 
     for (field, column) in batch.schema.fields.iter().zip(&batch.columns) {
         write_string(buf, field.name.as_bytes());
-        // The type string is the canonical name `ChType::Display` renders, the same
-        // string `parse_ch_type` accepts on decode; `validate_block` confirmed it
-        // round-trips.
+        // `validate_block` checked that the displayed name round-trips in wire order.
         if types_in_binary_format {
             write_binary_type(buf, &field.ch_type);
         } else {
@@ -443,7 +441,7 @@ fn write_state_prefix(
         }
         // Variant's own prefix is one fixed-width LE UInt64 discriminator mode.
         // Direct FORMAT Native always uses BASIC mode 0, then delegates to every
-        // alternative's prefix in canonical/global discriminator order.
+        // alternative's prefix in global discriminator order.
         ChType::Variant(alternatives) => {
             buf.extend_from_slice(&0u64.to_le_bytes());
             if let Column::Variant(col) = column {
@@ -482,7 +480,7 @@ fn write_state_prefix(
 /// uses FLATTENED word 3 (table order = physical child order) only when
 /// [`EncodeOptions::flattened_dynamic`] is set; otherwise it takes the V1/V2
 /// layout with an implicit empty `SharedVariant`, writing the type table and
-/// child prefixes in the canonical global order the decoder derives. The child
+/// child prefixes in rendered-name order. The child
 /// bodies remain bulk columns, so only the small type table is visited here and
 /// no per-row work is introduced.
 fn write_dynamic_state_prefix(
@@ -516,11 +514,6 @@ fn write_dynamic_state_prefix(
             };
             buf.extend_from_slice(&structure.to_le_bytes());
 
-            // For a real SharedVariant child, `validate_dynamic` proved the
-            // children are already in canonical global order, so the wire
-            // order is the memory order. For the implicit shared child, the
-            // order helper interleaves the virtual "SharedVariant" slot into
-            // the sorted typed names, the exact order the decoder rebuilds.
             let order = dynamic_wire_order(col);
             let direct_count = col
                 .children
@@ -657,12 +650,12 @@ fn dynamic_wire_shape(col: &DynamicColumn, options: &EncodeOptions) -> DynamicWi
 /// discriminator, holding `Some(memory index)` for a stored child and `None`
 /// for the implicit empty `SharedVariant` of a shared-less column.
 ///
-/// The decoder rebuilds the global order by sorting the typed canonical names
-/// together with `"SharedVariant"`, so a shared-less column (whose FLATTENED
-/// table order is not necessarily sorted) must be permuted here. A column with
-/// a real shared child was validated to already be in this order, so its
-/// mapping comes out the identity.
+/// A column with a real shared child supplies the full wire order. A shared-less
+/// column uses rendered-name order with an implicit SharedVariant.
 fn dynamic_wire_order(col: &DynamicColumn) -> Vec<Option<usize>> {
+    if col.shared_child_index().is_some() {
+        return (0..col.children.len()).map(Some).collect();
+    }
     let mut order: Vec<(String, Option<usize>)> = col
         .children
         .iter()
@@ -675,9 +668,7 @@ fn dynamic_wire_order(col: &DynamicColumn) -> Vec<Option<usize>> {
             (name, Some(index))
         })
         .collect();
-    if col.shared_child_index().is_none() {
-        order.push(("SharedVariant".to_string(), None));
-    }
+    order.push(("SharedVariant".to_string(), None));
     order.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     order.into_iter().map(|(_, slot)| slot).collect()
 }
@@ -692,8 +683,8 @@ fn write_dynamic_type_entry(buf: &mut Vec<u8>, ch_type: &ChType, types_in_binary
 
 /// Write the per-column bulk-state suffix after the value body.
 ///
-/// Variant owns no suffix bytes and delegates to every alternative in canonical
-/// order. No currently supported type writes suffix bytes, but keeping this
+/// Variant owns no suffix bytes and delegates in discriminator order.
+/// No currently supported type writes suffix bytes, but keeping this
 /// traversal symmetric with decode and the server preserves the correct
 /// insertion point for a future suffix-bearing type.
 fn write_state_suffix(
@@ -900,9 +891,7 @@ fn encode_dynamic_data(
     match dynamic_wire_shape(col, options) {
         DynamicWireShape::V1V2 => {
             let order = dynamic_wire_order(col);
-            // Memory child index -> wire discriminator. The identity for a
-            // column with a real shared child (validated canonical order); a
-            // permutation over the implicit SharedVariant slot otherwise.
+            // Map memory child indexes to wire discriminators.
             let mut discriminator_of = vec![u8::MAX; col.children.len()];
             for (discriminator, slot) in order.iter().enumerate() {
                 if let Some(index) = slot {
@@ -1026,7 +1015,7 @@ fn dynamic_flat_index_width(num_children: usize) -> usize {
 ///
 /// The mode word and every alternative's state prefix were written by
 /// [`write_state_prefix`]. The body is one global UInt8 discriminator per row,
-/// followed by each alternative's dense child body in canonical order. NULL is
+/// followed by each alternative's dense child body in header order. NULL is
 /// discriminator 255 and has no child body. Arrow routing offsets are not on the
 /// wire.
 ///
@@ -1036,7 +1025,7 @@ fn dynamic_flat_index_width(num_children: usize) -> usize {
 /// buffers. `validate_variant` has already proved those routing buffers are the
 /// canonical layout derived from these discriminators and that each child length
 /// matches its discriminator count, so this then performs one bulk child write
-/// per alternative in canonical order, with no allocation.
+/// per alternative in header order, with no allocation.
 fn encode_variant_data(
     buf: &mut Vec<u8>,
     field: &Field,
@@ -1684,7 +1673,7 @@ fn is_encodable(ch_type: &ChType) -> bool {
             is_valid_map_key_type(key) && is_encodable(key) && is_encodable(value.inner())
         }
         // Variant writes one discriminator run around dense child bodies, so it
-        // is encodable exactly when every canonical alternative is encodable.
+        // is encodable exactly when every alternative is encodable.
         ChType::Variant(alternatives) => alternatives.iter().all(is_encodable),
         // Dynamic's direct child types are carried by each block rather than by
         // the logical schema. Their recursive encodability is checked against

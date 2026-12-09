@@ -9,27 +9,139 @@ fn as_variant(column: &Column) -> &crate::column::VariantColumn {
 }
 
 #[test]
-fn variant_rejects_legacy_keyword_names_that_change_discriminators() {
-    let name = "Variant(Tuple(a UInt8), Tuple(values UInt8))";
+fn variant_preserves_text_header_order() {
+    use crate::native::encode::{encode_block, EncodeOptions};
+    use crate::native::stream_decoder::{BlockBoundary, BlockScanner};
+
+    for (name, rendered, first_is_tuple) in [
+        (
+            "Variant(Tuple(a UInt8), Tuple(values UInt8))",
+            "Variant(Tuple(a UInt8), Tuple(`values` UInt8))",
+            true,
+        ),
+        (
+            "Variant(Tuple(from UInt8), String)",
+            "Variant(Tuple(`from` UInt8), String)",
+            true,
+        ),
+        (
+            "Variant(Tuple(`values` UInt8), Tuple(a UInt8))",
+            "Variant(Tuple(`values` UInt8), Tuple(a UInt8))",
+            true,
+        ),
+        (
+            "Variant(String, Tuple(from UInt8))",
+            "Variant(String, Tuple(`from` UInt8))",
+            false,
+        ),
+    ] {
+        let mut builder = BlockBuilder::new()
+            .header(2, 2)
+            .column_header("v", name)
+            .raw_bytes(&0u64.to_le_bytes())
+            .raw_bytes(&[1, 0]);
+        builder = if !first_is_tuple {
+            builder.string_data(&["user_1"]).raw_bytes(&[79])
+        } else if rendered.ends_with("String)") {
+            builder.raw_bytes(&[13]).string_data(&["user_2"])
+        } else {
+            builder.raw_bytes(&[13, 79])
+        };
+        let data = builder
+            .column_header("id", "UInt8")
+            .raw_bytes(&[1, 2])
+            .build();
+        let options = DecodeOptions::default();
+        let decoded = decode_all_bytes(&data, &options).unwrap();
+        let mut scanner = BlockScanner::new(options.clone());
+        for end in 0..data.len() {
+            assert_eq!(scanner.scan(&data[..end]).unwrap(), BlockBoundary::NeedMore);
+        }
+        assert_eq!(
+            scanner.scan(&data).unwrap(),
+            BlockBoundary::Complete {
+                consumed: data.len(),
+                num_columns: 2,
+                num_rows: 2,
+            }
+        );
+        assert_eq!(
+            native_header_columns(&data, &options).unwrap(),
+            [
+                ("v".to_owned(), name.to_owned()),
+                ("id".to_owned(), "UInt8".to_owned()),
+            ]
+        );
+        let mut batch = decoded.chunks[0].as_ref().clone();
+        assert_eq!(decoded.schema.fields[0].ch_type.to_string(), rendered);
+        let variant = as_variant(batch.column(0));
+        let ChType::Variant(types) = &batch.schema.fields[0].ch_type else {
+            panic!("expected Variant type");
+        };
+        for (row, (child, expected)) in [(1, 79), (0, 13)].into_iter().enumerate() {
+            assert_eq!(variant.value_position(row), Some((child, 0)));
+            match (&types[child as usize], &variant.variants[child as usize]) {
+                (ChType::Tuple(_), Column::Tuple(tuple)) => {
+                    let Column::UInt8(values) = &tuple.fields[0] else {
+                        panic!("expected UInt8 field");
+                    };
+                    assert_eq!(values.values, [expected]);
+                }
+                (ChType::String, Column::Utf8(values)) => {
+                    assert_eq!(
+                        values.value(0),
+                        if row == 0 { b"user_2" } else { b"user_1" }
+                    );
+                }
+                other => panic!("unexpected alternative {other:?}"),
+            }
+        }
+        batch.schema.fields[0].ch_type = parse_wire_type(name).unwrap();
+        let bytes = encode_block(&batch, &EncodeOptions::default()).unwrap();
+        assert_eq!(
+            native_header_columns(&bytes, &options).unwrap()[0].1,
+            rendered
+        );
+        let roundtrip = decode_all_bytes(&bytes, &options).unwrap();
+        assert_eq!(roundtrip.schema, decoded.schema);
+        assert_eq!(roundtrip.chunks[0].columns, batch.columns);
+    }
+}
+
+#[test]
+fn variant_preserves_binary_header_order() {
+    use crate::native::stream_decoder::{BlockBoundary, BlockScanner};
+    use crate::native::type_binary::write_binary_type;
+
+    let alternatives =
+        ["a", "values"].map(|name| ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]));
+    let ty = ChType::Variant(alternatives.to_vec());
+    let mut header = vec![1, b'v'];
+    write_binary_type(&mut header, &ty);
     let data = BlockBuilder::new()
-        .header(1, 1)
-        .column_header("v", name)
+        .header(1, 2)
+        .raw_bytes(&header)
         .raw_bytes(&0u64.to_le_bytes())
-        .raw_bytes(&[1, 13])
+        .raw_bytes(&[1, 0, 13, 79])
         .build();
     let options = DecodeOptions::default();
+    let decoded = decode_all_bytes_binary_types(&data, &options).unwrap();
+    assert_eq!(decoded.schema.fields[0].ch_type, ty);
+    let variant = as_variant(decoded.chunks[0].column(0));
+    for (row, (index, expected)) in [(1, 79), (0, 13)].into_iter().enumerate() {
+        assert_eq!(variant.value_position(row), Some((index, 0)));
+        let Column::Tuple(tuple) = &variant.variants[index as usize] else {
+            panic!("expected Tuple child");
+        };
+        let Column::UInt8(value) = &tuple.fields[0] else {
+            panic!("expected UInt8 field");
+        };
+        assert_eq!(value.values, [expected]);
+    }
     assert!(matches!(
-        decode_all_bytes(&data, &options),
-        Err(DecodeError::UnsupportedType { .. })
+        BlockScanner::new_binary_types(options).scan(&data),
+        Ok(BlockBoundary::Complete { consumed, .. }) if consumed == data.len()
     ));
-    assert!(matches!(
-        crate::native::stream_decoder::BlockScanner::new(options).scan(&data),
-        Err(DecodeError::UnsupportedType { .. })
-    ));
-
-    let unchanged = "Variant(UInt8, Tuple(values UInt8))";
-    let canonical = "Variant(Tuple(`values` UInt8), UInt8)";
-    assert_eq!(parse_native_type(unchanged).unwrap().to_string(), canonical,);
 }
 
 #[test]
@@ -45,28 +157,6 @@ fn variant_rejects_duplicate_canonical_wire_alternatives() {
         decode_all_bytes(&data, &DecodeOptions::default()),
         Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == name
     ));
-}
-
-#[test]
-fn variant_decodes_backticked_keyword_in_canonical_order() {
-    let name = "Variant(Tuple(`values` UInt8), Tuple(a UInt8))";
-    let data = BlockBuilder::new()
-        .header(1, 1)
-        .column_header("v", name)
-        .raw_bytes(&0u64.to_le_bytes())
-        .raw_bytes(&[0, 13])
-        .build();
-    let decoded = decode_all_bytes(&data, &DecodeOptions::default()).unwrap();
-    let variant = as_variant(decoded.chunks[0].column(0));
-    assert_eq!(decoded.schema.fields[0].ch_type.to_string(), name);
-    assert_eq!(variant.value_position(0), Some((0, 0)));
-    let Column::Tuple(tuple) = &variant.variants[0] else {
-        panic!("expected a Tuple child");
-    };
-    let Column::UInt8(value) = &tuple.fields[0] else {
-        panic!("expected a UInt8 field");
-    };
-    assert_eq!(value.values, [13]);
 }
 
 #[test]
@@ -149,6 +239,7 @@ fn test_parse_variant_rejects_more_than_255_raw_parts() {
     let names = vec!["Int8"; 256].join(", ");
     let type_name = format!("Variant({names})");
     assert_eq!(parse_ch_type(&type_name), None);
+    assert_eq!(parse_wire_type(&type_name), None);
 
     // 255 parts stay within the cap and parse (deduping to a single
     // alternative here).

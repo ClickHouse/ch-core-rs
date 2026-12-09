@@ -2352,13 +2352,19 @@ such as `Array(Nullable(String))` remains valid. `Nullable(Variant(...))` and
 `LowCardinality(Variant(...))` are illegal because Variant already has intrinsic
 NULL.
 
-**Logical type:** `ChType::Variant(Vec<ChType>)`, with alternatives stored in
-`Display` order. The alternative index is the global ClickHouse discriminator.
-Native decode returns `UnsupportedType` if sorting textual alternatives by
-their wire names or taking binary alternatives in descriptor order disagrees
-with `Display` order. The declaration parser also rejects a Variant if it
-contains a bare Tuple or Nested field name that needs quoting, such as `from`,
-`values` or `select`, and the alternative sort orders differ.
+**Logical type:** `ChType::Variant(Vec<ChType>)`. Native decode and
+`native::decode::parse_wire_type` keep the alternatives in the order supplied
+by the textual header or binary descriptor. The alternative index is the
+global ClickHouse discriminator. Duplicate wire alternatives are rejected.
+`ChType::to_string()` keeps that order and applies the core's identifier
+quoting. For the exact textual spelling, use
+`native::decode::native_header_columns` on the original Native block. This
+also works on the block from a TCP `InsertSchema` event.
+
+`native::decode::parse_ch_type` sorts Variant declarations by rendered names.
+It rejects a declaration if it contains a bare Tuple or Nested field name
+that needs quoting, such as `from`, `values` or `select`, and quoting changes
+the alternative sort order.
 
 **Wire payload:** direct `FORMAT Native` always uses BASIC Variant
 serialization at the pinned server tag. For a block with rows, the complete
@@ -2394,7 +2400,7 @@ the outer Null child. This preserves the full ClickHouse range without copying
 the decoded buffers.
 
 **Rust buffer:** `Column::Variant(VariantColumn)`. `VariantColumn::variants`
-contains one dense `Column` per canonical alternative. `VariantLayout::Flat`
+contains one dense `Column` per alternative in discriminator order. `VariantLayout::Flat`
 stores the top-level `{ type_ids: Vec<i8>, offsets: Vec<i32> }`; the nested form
 adds deterministic `VariantGroup` routing buffers.
 `nulls: NothingColumn` provides the explicit Arrow Null child length.
@@ -2474,11 +2480,11 @@ FLATTENED:
   state suffixes in table order
 ```
 
-The V1/V2 table contains direct typed children only. The physical Variant also
-has one implicit `SharedVariant` String child; direct types plus SharedVariant
-are globally sorted by canonical type name before discriminators are assigned.
-Native decode returns `UnsupportedType` when the text or binary V1/V2 type
-order differs from `Display` order.
+The V1/V2 table contains direct typed children in server discriminator order.
+The physical Variant has one implicit `SharedVariant` String child, inserted
+after the names that sort before `SharedVariant`. Decode keeps the relative
+order of the typed children in either a textual or binary table. A name below
+`SharedVariant` cannot follow one above it.
 `255` is NULL. SharedVariant cells are String-framed opaque blobs containing one
 binary data-type descriptor followed by exactly one value's `serializeBinary`
 payload. The core keeps each blob opaque instead of introducing a per-row type
@@ -3193,8 +3199,11 @@ one valid wire form, and encode commits to these:
   with rows writes the all-zero offsets and nothing else.
 - **Variant.** Encode always writes direct Native BASIC mode 0, then each
   alternative's state prefix, the complete global discriminator run, and each
-  dense alternative body in canonical order. The input must use the exact flat
-  or nested Arrow routing layout derived by `VariantColumn::try_new`; validation
+  dense alternative body in `ChType::Variant` order. Encode requires distinct,
+  legal alternatives and uses the supplied order without checking or changing
+  it. The caller must match the server's header order. Use `parse_wire_type`
+  with the server's insert schema text to get that order. The input must use
+  the exact flat or nested Arrow routing layout derived by `VariantColumn::try_new`; validation
   checks every type id, occurrence offset, child length, and NULL child before
   writing. Alternative state suffixes are traversed in the same order after the
   bodies. A zero-row block writes no mode word or child prefix.
@@ -3204,11 +3213,17 @@ one valid wire form, and encode commits to these:
   discriminators, then dense geo children in canonical order.
 - **Dynamic.** A column with SharedVariant writes direct V1 below revision
   54473 or V2 at and above it, the direct type table, BASIC mode 0, the complete
-  UInt8 discriminator run, then dense children in canonical global order. A
-  column without SharedVariant writes FLATTENED word 3, its typed child table,
-  the smallest fixed-width index run, then dense bodies. Validation checks the
-  table/order/max-types and every routing/child invariant before either form is
-  emitted. A zero-row block writes no Dynamic structure or child prefix.
+  UInt8 discriminator run, then dense children in the supplied discriminator
+  order. The caller must supply the target server's typed child order.
+  SharedVariant must occupy its name-based slot so the server can reconstruct
+  the full discriminator list from the typed table.
+  A column without SharedVariant writes FLATTENED word 3 when enabled.
+  Otherwise, the encoder sorts its typed children by rendered name, inserts
+  an empty SharedVariant, and remaps the discriminator run. Validation checks
+  type uniqueness, SharedVariant placement, limits, and child routing. A
+  zero-row block writes no Dynamic structure or child prefix.
+  This V1/V2 conversion can swap keyword Tuple children on servers before
+  26.5. Enable `flattened_dynamic` to preserve their order.
 - **JSON.** A `Text` body writes STRING (structure word 1) then one
   length-prefixed document per row. A structured body writes FLATTENED (word 3)
   ONLY when `EncodeOptions.flattened_dynamic` is set AND the column carries no

@@ -27,10 +27,12 @@ use crate::native::protocol::{
 };
 use crate::native::type_binary::{read_binary_type, BinaryTypeError, BinaryTypeScanner};
 use crate::native::type_parser::{
-    is_low_cardinality_inner, is_valid_variant_alternative, normalize_type_whitespace,
-    parse_native_type, resolves_to_nothing, unsupported_header_type_name,
+    is_low_cardinality_inner, is_valid_variant_alternative, resolves_to_nothing,
+    unsupported_header_type_name,
 };
-pub use crate::native::type_parser::{low_cardinality_dict_value_type, parse_ch_type};
+pub use crate::native::type_parser::{
+    low_cardinality_dict_value_type, parse_ch_type, parse_wire_type,
+};
 
 /// Errors that can occur during Native format decoding.
 #[derive(Debug)]
@@ -339,8 +341,7 @@ struct DynamicState {
 
 #[derive(Debug)]
 struct DynamicTypeEntry {
-    canonical_name: String,
-    wire_name: Option<String>,
+    before_shared: bool,
     child: DynamicStateChild,
 }
 
@@ -904,8 +905,8 @@ fn read_variant_state(reader: &mut ByteReader, column: &str) -> Result<(), Decod
 
 /// Consume a column's `deserializeBinaryBulkStateSuffix` bytes after its body.
 ///
-/// Variant owns no suffix bytes, but delegates to every alternative in canonical
-/// order. None of the types currently supported by this crate emits suffix bytes;
+/// Variant owns no suffix bytes, but delegates to every alternative in
+/// discriminator order. None of the types currently supported by this crate emits suffix bytes;
 /// keeping the recursive traversal explicit mirrors the server and gives the
 /// first future suffix-bearing type one correct integration point.
 fn read_state_suffix(
@@ -1041,7 +1042,7 @@ fn read_dynamic_state(
             dynamic_type_entry(ty, None, &mut names, column)?
         } else {
             let name = reader.read_varint_string()?;
-            read_dynamic_text_type(&name, kind, &mut names, column)?
+            read_dynamic_text_type(&name, &mut names, column)?
         };
         typed.push(entry);
     }
@@ -1054,7 +1055,7 @@ fn read_dynamic_state(
                 format!("Variant discriminator mode {mode} is not BASIC mode 0"),
             ));
         }
-        dynamic_variant_children(typed, options.types_in_binary_format, max_types, column)?
+        dynamic_variant_children(typed, column)?
     } else {
         typed.into_iter().map(|entry| entry.child).collect()
     };
@@ -1064,16 +1065,14 @@ fn read_dynamic_state(
 
 fn read_dynamic_text_type(
     name: &str,
-    kind: DynamicWireKind,
     names: &mut std::collections::BTreeSet<String>,
     column: &str,
 ) -> Result<DynamicTypeEntry, DecodeError> {
-    let ty = parse_native_type(name).ok_or_else(|| DecodeError::UnsupportedType {
+    let ty = parse_wire_type(name).ok_or_else(|| DecodeError::UnsupportedType {
         column: column.to_string(),
         type_name: name.to_string(),
     })?;
-    let wire_name = (kind == DynamicWireKind::Variant).then_some(name);
-    dynamic_type_entry(ty, wire_name, names, column)
+    dynamic_type_entry(ty, Some(name), names, column)
 }
 
 fn dynamic_type_entry(
@@ -1095,55 +1094,46 @@ fn dynamic_type_entry(
             type_name: unsupported,
         });
     }
-    if !names.insert(canonical_name.clone()) {
+    let before_shared = wire_name.map(str::trim).unwrap_or(&canonical_name) < "SharedVariant";
+    if !names.insert(canonical_name) {
         return Err(invalid_dynamic(
             column,
-            format!("duplicate canonical runtime type {canonical_name}"),
+            format!("duplicate canonical runtime type {ch_type}"),
         ));
     }
-    let wire_name = wire_name
-        .filter(|name| *name != canonical_name)
-        .map(|name| normalize_type_whitespace(name).into_owned());
     Ok(DynamicTypeEntry {
-        canonical_name,
-        wire_name,
+        before_shared,
         child: DynamicStateChild::Typed(ch_type),
     })
 }
 
 fn dynamic_variant_children(
-    mut entries: Vec<DynamicTypeEntry>,
-    binary_types: bool,
-    max_types: u8,
+    entries: Vec<DynamicTypeEntry>,
     column: &str,
 ) -> Result<Vec<DynamicStateChild>, DecodeError> {
-    let unsupported = || DecodeError::UnsupportedType {
-        column: column.to_string(),
-        type_name: ChType::Dynamic { max_types }.to_string(),
-    };
-    // Binary tables list typed children in wire discriminator order.
-    if binary_types
-        && entries
-            .windows(2)
-            .any(|pair| pair[0].canonical_name > pair[1].canonical_name)
-    {
-        return Err(unsupported());
-    }
-    entries.push(DynamicTypeEntry {
-        canonical_name: "SharedVariant".to_string(),
-        wire_name: None,
-        child: DynamicStateChild::Shared,
-    });
-    entries.sort_unstable_by(|left, right| left.canonical_name.cmp(&right.canonical_name));
-    let mut previous = None;
-    for entry in &entries {
-        let name = entry.wire_name.as_deref().unwrap_or(&entry.canonical_name);
-        if previous.is_some_and(|prev| prev >= name) {
-            return Err(unsupported());
+    // SerializationDynamic omits SharedVariant from the ordered type table.
+    let mut children = Vec::with_capacity(entries.len() + 1);
+    let mut added_shared = false;
+    for entry in entries {
+        match (entry.before_shared, added_shared) {
+            (true, true) => {
+                return Err(invalid_dynamic(
+                    column,
+                    "runtime type table crosses the SharedVariant name boundary",
+                ));
+            }
+            (false, false) => {
+                children.push(DynamicStateChild::Shared);
+                added_shared = true;
+            }
+            _ => {}
         }
-        previous = Some(name);
+        children.push(entry.child);
     }
-    Ok(entries.into_iter().map(|entry| entry.child).collect())
+    if !added_shared {
+        children.push(DynamicStateChild::Shared);
+    }
+    Ok(children)
 }
 
 /// Shared reason for a traversal that ran past the retained preorder states.
@@ -1785,7 +1775,7 @@ fn decode_values(
 /// At v26.6.1.1193-stable, `SerializationVariant` in
 /// `src/DataTypes/Serializations/SerializationVariant.cpp` writes BASIC Native
 /// bodies as exactly `num_rows` global UInt8 discriminators followed by every
-/// alternative's dense body in canonical type-name order. Discriminator 255 is
+/// alternative's dense body in header order. Discriminator 255 is
 /// NULL and consumes no child value; every other byte indexes `alternatives`.
 /// Child counts and Arrow i32 offsets are derived in one discriminator pass,
 /// with no per-row allocation. The mode word and child state prefixes were
@@ -1834,7 +1824,7 @@ fn decode_variant(
 ///
 /// At `v26.6.1.1193-stable`, V1/V2 are BASIC Variant bodies: one UInt8 local
 /// discriminator per row, then one dense body per block-local child in global
-/// canonical-name order. The implicit SharedVariant child is a String body whose
+/// server name order. The implicit SharedVariant child is a String body whose
 /// cells are arbitrary binary descriptor+value blobs. FLATTENED word 3 instead
 /// writes the smallest fixed-width index for `children.len() + 1` values, where
 /// the final index is NULL, then dense typed child bodies in table order.
@@ -3047,7 +3037,7 @@ fn empty_column(ch_type: &ChType) -> Column {
         )),
         // A zero-row Native block skips Variant's mode prefix and every child
         // body. Build the same Arrow union tree a populated decode would, over
-        // one empty child column per canonical alternative and an empty Null
+        // one empty child column per alternative and an empty Null
         // child. Header validation already proved 1..=255 alternatives, so the
         // layout constructor cannot fail here.
         ChType::Variant(alternatives) => {
@@ -3247,30 +3237,60 @@ fn decode_next_block_with_settings_unchecked(
     reader: &mut ByteReader,
     options: &DecodeSettings,
 ) -> Result<Option<ColBatch>, DecodeError> {
-    // A BlockInfo preamble precedes each block when the producer used a protocol
-    // revision > 0. Its first byte is also where a clean end-of-stream boundary
-    // falls, so `read_block_info` reports that case as `Ok(false)`.
-    if options.protocol_revision > 0 {
+    let Some((num_cols, num_rows)) = read_block_counts(reader, options.protocol_revision)? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_block_body(
+        reader, options, num_cols, num_rows,
+    )?))
+}
+
+fn read_block_counts(
+    reader: &mut ByteReader,
+    protocol_revision: u64,
+) -> Result<Option<(usize, usize)>, DecodeError> {
+    // A framed block starts with BlockInfo. Otherwise only an empty input
+    // marks a clean end-of-stream boundary.
+    if protocol_revision > 0 {
         if !read_block_info(reader)? {
             return Ok(None);
         }
-        let num_cols = varint_usize(reader.read_varint()?, "column count")?;
-        let num_rows = varint_usize(reader.read_varint()?, "row count")?;
-        return Ok(Some(decode_block_body(
-            reader, options, num_cols, num_rows,
-        )?));
-    }
-
-    // No protocol framing. Only an empty reader is a clean block boundary.
-    // Once the column-count VarUInt starts, EOF means the block is partial.
-    if reader.remaining() == 0 {
+    } else if reader.remaining() == 0 {
         return Ok(None);
     }
     let num_cols = varint_usize(reader.read_varint()?, "column count")?;
     let num_rows = varint_usize(reader.read_varint()?, "row count")?;
-    Ok(Some(decode_block_body(
-        reader, options, num_cols, num_rows,
-    )?))
+    Ok(Some((num_cols, num_rows)))
+}
+
+/// Read column names and exact UTF-8 type strings from the first textual
+/// Native block. The returned strings retain the server's spelling.
+///
+/// Walks all column bodies in the first block without materializing values
+/// and ignores trailing bytes. Types and serialization must be supported.
+/// An empty or incomplete input returns an I/O error with kind
+/// [`io::ErrorKind::UnexpectedEof`]. Binary type headers are unsupported and
+/// can also produce this error when read as text.
+pub fn native_header_columns(
+    block: &[u8],
+    options: &DecodeOptions,
+) -> Result<Vec<(String, String)>, DecodeError> {
+    ensure_supported_protocol_revision(options.protocol_revision)?;
+    let settings = DecodeSettings::text(options);
+    let mut reader = ByteReader::new(block);
+    let (num_cols, num_rows) =
+        read_block_counts(&mut reader, options.protocol_revision)?.ok_or_else(need_more_bytes)?;
+    check_header_count(num_cols, "column count", &reader)?;
+    let mut columns = Vec::with_capacity(reader.capacity_for(num_cols, 2));
+    for _ in 0..num_cols {
+        let mut type_name = String::new();
+        let (name, ch_type) = read_column_header(&mut reader, &settings, |raw| type_name = raw)?;
+        if num_rows > 0 {
+            skip_column_data(&mut reader, &ch_type, num_rows, &name, &settings)?;
+        }
+        columns.push((name, type_name));
+    }
+    Ok(columns)
 }
 
 /// Read one column header: name, type string, and the optional custom
@@ -3282,6 +3302,7 @@ fn decode_next_block_with_settings_unchecked(
 fn read_column_header(
     reader: &mut ByteReader,
     options: &DecodeSettings,
+    capture_type_name: impl FnOnce(String),
 ) -> Result<(String, ChType), DecodeError> {
     let col_name = reader.read_varint_string()?;
     let ch_type = if options.types_in_binary_format {
@@ -3296,10 +3317,14 @@ fn read_column_header(
         })?
     } else {
         let type_name = reader.read_varint_string()?;
-        parse_native_type(&type_name).ok_or_else(|| DecodeError::UnsupportedType {
-            column: col_name.clone(),
-            type_name,
-        })?
+        let Some(ch_type) = parse_wire_type(&type_name) else {
+            return Err(DecodeError::UnsupportedType {
+                column: col_name,
+                type_name,
+            });
+        };
+        capture_type_name(type_name);
+        ch_type
     };
 
     // Per-column custom-serialization marker, present at revision >= 54454, for
@@ -3408,12 +3433,13 @@ fn scan_column_header_state(
                 state.offset = reader.position();
                 return Err(need_more_bytes());
             };
-            state.ch_type = Some(parse_native_type(&type_name).ok_or_else(|| {
-                DecodeError::UnsupportedType {
-                    column: name.to_string(),
-                    type_name,
-                }
-            })?);
+            state.ch_type =
+                Some(
+                    parse_wire_type(&type_name).ok_or_else(|| DecodeError::UnsupportedType {
+                        column: name.to_string(),
+                        type_name,
+                    })?,
+                );
         }
         state.offset = reader.position();
     }
@@ -3542,7 +3568,7 @@ fn decode_block_body(
     let mut columns = Vec::with_capacity(col_capacity);
 
     for _ in 0..num_cols {
-        let (col_name, ch_type) = read_column_header(reader, options)?;
+        let (col_name, ch_type) = read_column_header(reader, options, |_| {})?;
 
         if num_rows == 0 {
             columns.push(empty_column(&ch_type));
@@ -4651,7 +4677,7 @@ fn scan_prefix_task(
                     let type_name = std::str::from_utf8(bytes)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     let entry =
-                        read_dynamic_text_type(type_name, kind, &mut dynamic.names, &state.column)?;
+                        read_dynamic_text_type(type_name, &mut dynamic.names, &state.column)?;
                     dynamic.entry_len = None;
                     dynamic.entry_length = PartialVarint::default();
                     entry
@@ -4670,12 +4696,7 @@ fn scan_prefix_task(
                         format!("Variant discriminator mode {mode} is not BASIC mode 0"),
                     ));
                 }
-                dynamic_variant_children(
-                    dynamic.typed,
-                    state.settings.types_in_binary_format,
-                    dynamic.max_types,
-                    &state.column,
-                )?
+                dynamic_variant_children(dynamic.typed, &state.column)?
             } else {
                 dynamic.typed.into_iter().map(|entry| entry.child).collect()
             };
