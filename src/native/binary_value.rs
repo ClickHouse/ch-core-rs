@@ -1681,12 +1681,18 @@ fn check_type(
     }
 }
 
-/// Whether `ch_type` is `Dynamic` after alias expansion.
-fn resolves_to_dynamic(ch_type: &ChType) -> bool {
-    match ch_type.physical_delegate_ref() {
-        Some(delegate) => resolves_to_dynamic(delegate.as_ref()),
-        None => matches!(ch_type, ChType::Dynamic { .. }),
+/// Whether `ch_type` is `Dynamic` after `SimpleAggregateFunction` wrappers.
+/// Other aliases never expand to Dynamic. Chains past `MAX_TYPE_DEPTH` return
+/// false and are rejected by the depth walk.
+fn resolves_to_dynamic(mut ch_type: &ChType) -> bool {
+    for _ in 0..=MAX_TYPE_DEPTH {
+        match ch_type {
+            ChType::SimpleAggregateFunction { inner, .. } => ch_type = inner,
+            ChType::Dynamic { .. } => return true,
+            _ => return false,
+        }
     }
+    false
 }
 
 /// Check descriptor depth without column shape or single-value coverage.
@@ -2581,6 +2587,33 @@ mod tests {
                 ));
                 assert_eq!(buf, [0xaa]);
             }
+        }
+    }
+
+    #[test]
+    fn deep_alias_chain_under_dynamic_wrappers_hits_the_depth_limit() {
+        let column = decode_binary_value(&parse("Dynamic"), &[0]).unwrap();
+        for wrap in [
+            ChType::Nullable as fn(Box<ChType>) -> ChType,
+            ChType::LowCardinality,
+        ] {
+            let mut inner = parse("Dynamic");
+            for _ in 0..1_000_000 {
+                inner = ChType::SimpleAggregateFunction {
+                    func: "anyLast".into(),
+                    inner: Box::new(inner),
+                };
+            }
+            let ch_type = wrap(Box::new(inner));
+            let decoded = decode_binary_value(&ch_type, &[0]);
+            let mut buf = vec![0xaa];
+            let encoded = encode_binary_value(&mut buf, &ch_type, &column, 0);
+            std::mem::forget(ch_type);
+            for result in [decoded.map(|_| ()), encoded] {
+                assert!(matches!(result, Err(BinaryValueError::Invalid(reason))
+                    if reason == format!("nesting exceeds {MAX_TYPE_DEPTH}")));
+            }
+            assert_eq!(buf, [0xaa]);
         }
     }
 
