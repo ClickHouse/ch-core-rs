@@ -215,7 +215,8 @@ block bytes for `INSERT` with `native::encode::encode_block` or
 Dynamic shared cells and JSON shared-data values stay as binary blobs during
 bulk decode. Use `native::binary_value::read_binary_type_prefix` and
 `decode_binary_value` to decode a cell on demand, including JSON inside
-containers. The corresponding writers build cells for encoding.
+containers and Dynamic values such as `Array(Dynamic)`. The corresponding
+writers build cells for encoding.
 
 ## Repo layout
 

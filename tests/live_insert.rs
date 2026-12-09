@@ -50,6 +50,7 @@ const DYNAMIC_BINARY_TABLE: &str = "ch_core_rs_encode_dynamic_binary_test";
 const JSON_TABLE: &str = "ch_core_rs_encode_json_test";
 const JSON_BINARY_TABLE: &str = "ch_core_rs_encode_json_binary_test";
 const SHARED_CELLS_TABLE: &str = "ch_core_rs_encode_shared_cells_test";
+const NESTED_DYNAMIC_TABLE: &str = "ch_core_rs_encode_nested_dynamic_test";
 const TUPLE_KEYWORDS_TABLE: &str = "ch_core_rs_encode_tuple_keywords_test";
 
 /// The canonical `JSON` type declaration reused by the JSON round-trip tests.
@@ -2504,4 +2505,95 @@ fn encoded_shared_cells_insert_through_server() {
          Decimal(18, 3)\t123.456\n\
          None\t\n"
     );
+}
+
+#[test]
+#[ignore = "requires a live ClickHouse server; run with --ignored"]
+fn nested_dynamic_shared_cells_roundtrip_through_server() {
+    use ch_core_rs::native::binary_value::{
+        decode_binary_value, encode_binary_value, read_binary_type_prefix,
+    };
+
+    let server = Server::from_env();
+    let native = server.select(
+        "SELECT '{\"g\":[13,\"x\"]}'::JSON::Dynamic(max_types=0) AS j, \
+         [toInt64(13)::Dynamic, 'x'::Dynamic, NULL::Dynamic]::Dynamic(max_types=0) AS a \
+         SETTINGS input_format_json_infer_array_of_dynamic_from_array_of_different_types=1 \
+         FORMAT Native",
+    );
+    let decoded = decode_all_bytes(&native, &DecodeOptions::default()).unwrap();
+    let chunk = &decoded.chunks[0];
+
+    let decode_cell = |cell: &[u8]| {
+        let (ty, prefix) = read_binary_type_prefix(cell).unwrap();
+        let column = decode_binary_value(&ty, &cell[prefix..]).unwrap();
+        let mut encoded = cell[..prefix].to_vec();
+        encode_binary_value(&mut encoded, &ty, &column, 0).unwrap();
+        assert_eq!(encoded, cell);
+        (column, encoded)
+    };
+    let check_array = |column: &Column, with_null| {
+        let Column::Array(array) = column else {
+            panic!("expected Array(Dynamic)")
+        };
+        let Column::Dynamic(dynamic) = array.values.as_ref() else {
+            panic!("expected Dynamic elements")
+        };
+        let expected_ids = if with_null {
+            &[0, 0, u32::MAX][..]
+        } else {
+            &[0, 0]
+        };
+        assert_eq!(dynamic.type_ids, expected_ids);
+        let [DynamicChild::Shared(cells)] = dynamic.children.as_slice() else {
+            panic!("expected one SharedVariant child")
+        };
+        let (Column::Int64(int), _) = decode_cell(cells.value(0)) else {
+            panic!("expected Int64")
+        };
+        let (Column::Utf8(string), _) = decode_cell(cells.value(1)) else {
+            panic!("expected String")
+        };
+        assert_eq!(int.values, [13]);
+        assert_eq!(string.value(0), b"x");
+    };
+    let encoded = chunk
+        .columns
+        .iter()
+        .map(|column| {
+            let Column::Dynamic(dynamic) = column else {
+                panic!("expected Dynamic")
+            };
+            let [DynamicChild::Shared(cells)] = dynamic.children.as_slice() else {
+                panic!("expected one SharedVariant child")
+            };
+            let (value, encoded) = decode_cell(cells.value(0));
+            if let Column::Json(json) = &value {
+                let JsonBody::Structured(body) = &json.body else {
+                    panic!("expected structured JSON")
+                };
+                assert_eq!(body.shared_paths.value(0), b"g");
+                let (array, _) = decode_cell(body.shared_values.value(0));
+                check_array(&array, false);
+            } else {
+                check_array(&value, true);
+            }
+            let shared = DynamicChild::Shared(utf8_column(&[&encoded]));
+            Column::Dynamic(DynamicColumn::try_new(&[0], vec![shared]).unwrap())
+        })
+        .collect();
+
+    let batch = ColBatch::new(chunk.schema.clone(), encoded, 1);
+    let bytes = encode_block(&batch, &EncodeOptions::default()).unwrap();
+    server.ddl(&format!("DROP TABLE IF EXISTS {NESTED_DYNAMIC_TABLE}"));
+    server.ddl(&format!(
+        "CREATE TABLE {NESTED_DYNAMIC_TABLE} (j Dynamic(max_types=0), a Dynamic(max_types=0)) \
+         ENGINE = Memory"
+    ));
+    server.insert_native_into(NESTED_DYNAMIC_TABLE, &bytes);
+    let result = server.select(&format!(
+        "SELECT toString(j), toString(a) FROM {NESTED_DYNAMIC_TABLE} FORMAT TSVRaw"
+    ));
+    server.ddl(&format!("DROP TABLE IF EXISTS {NESTED_DYNAMIC_TABLE}"));
+    assert_eq!(result, b"{\"g\":[13,\"x\"]}\t[13,'x',NULL]\n");
 }
