@@ -2662,13 +2662,26 @@ validation.
 default and no paths are declared. Otherwise the server emits `JSON(...)` joining
 these in order: `max_dynamic_types=M` (only when != 32), `max_dynamic_paths=N`
 (only when != 1024), the typed paths sorted lexicographically (each
-`<path> <TypeName>`), the `SKIP <path>` entries sorted, then the
-`SKIP REGEXP '<regex>'` entries. Each path renders through the server's
-`backQuoteIfNeed` on the WHOLE path, so a dotted path such as `a.b` always
-backtick-quotes to `` `a.b` `` and a path literally named `SKIP`
-(case-insensitive) always quotes; the parser strips the quoting back to the bare
-path string. `parse_ch_type` canonicalizes an unsorted or out-of-order header
-into this form, so `parse(display(t)) == t`. Parameter bounds are
+`<path> <TypeName>`), the sorted unique `SKIP <path>` entries, then the
+`SKIP REGEXP '<regex>'` entries. Regexps keep their order in wire type names
+and binary descriptors. SQL declarations sort them. Both preserve duplicates.
+Both `encode_block` and `encode_block_binary_types` reject unsorted regexps
+with `InconsistentBatch`. SQL header parsing sorts regexps, which can change
+Variant member order. A binary header keeps the order and the server accepts
+it, so the binary-mode rejection is stricter than the server. It stays because
+encode validation is shared by both modes and does not know the header mode.
+Only a type decoded from a binary descriptor can carry unsorted regexps.
+Quoting applies to the whole path, so `a.b` prints as `` `a.b` ``. Typed
+paths named `skip` in any case are backtick-quoted. `SKIP` clauses use
+`backQuoteIfNeed`, so `JSON(SKIP skip)` prints bare. Core follows the 26.8
+keyword quoting for `from` and `values`. It also accepts the bare forms that
+26.3 prints. `parse_ch_type` orders Variant members by 26.8 quoting, so members
+with JSON paths named `from` or `values` can order differently on 26.3.
+Use `parse_wire_type` to keep the order in server-printed names.
+`native_header_columns` exposes exact textual header names.
+ClickHouse also prints a skip path named `REGEXP` bare. Core accepts that
+name, while ClickHouse's SQL parser expects a string literal after `SKIP REGEXP`.
+`parse_ch_type` canonicalizes the JSON parameter order. Parameter bounds are
 `max_dynamic_paths` <= 10000, `max_dynamic_types` <= 254, and typed paths <=
 1000; a header past any bound, a duplicate parameter, or the legacy
 `Object('json')` spelling (unregistered at this tag) is `UnsupportedType`. A

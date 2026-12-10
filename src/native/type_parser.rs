@@ -60,11 +60,21 @@ pub fn parse_wire_type(type_name: &str) -> Option<ChType> {
     )
 }
 
+/// Parse a text type name with SQL regexp sorting and supplied Variant order.
+pub(crate) fn parse_text_header(type_name: &str) -> Option<ChType> {
+    parse_ch_type_depth(
+        &normalize_type_whitespace(type_name),
+        0,
+        TypeParseMode::TextHeader,
+    )
+}
+
 #[derive(Clone, Copy)]
 enum TypeParseMode<'a> {
     // Track bare field names that need quoting within the current Variant.
     Logical(Option<&'a Cell<bool>>),
     Wire,
+    TextHeader,
 }
 
 /// Rewrite insignificant whitespace in a type name to the canonical spacing
@@ -232,7 +242,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -
             if parts.len() > u8::MAX as usize {
                 return None;
             }
-            if matches!(mode, TypeParseMode::Wire) {
+            if !matches!(mode, TypeParseMode::Logical(_)) {
                 let mut alternatives = Vec::with_capacity(parts.len());
                 let mut names = std::collections::HashSet::with_capacity(parts.len());
                 for part in parts {
@@ -1004,9 +1014,10 @@ fn parse_nested_elements(
 /// <path>`, then a typed path `<path> <TypeName>`. Duplicate parameters, a typed
 /// path that repeats a name, or any value past the server's construction limits
 /// (`max_dynamic_paths` <= 10000, `max_dynamic_types` <= 254, typed paths <=
-/// 1000) return `None` (-> `UnsupportedType`). Typed paths, skip paths, and skip
-/// regexps are sorted so the parsed type is already canonical and round-trips
-/// through `Display`.
+/// 1000) return `None` (-> `UnsupportedType`). Typed and skip paths are sorted.
+/// Skip regexps keep their wire order and duplicates. SQL declarations sort
+/// regexps like `createObject` in `DataTypeObject.cpp` at v26.3.77.6-lts and
+/// v26.8.1.2041-lts.
 fn parse_json_arguments(inner: &str, depth: usize, mode: TypeParseMode<'_>) -> Option<ChType> {
     let mut max_dynamic_paths = JSON_DEFAULT_MAX_DYNAMIC_PATHS;
     let mut max_dynamic_types = JSON_DEFAULT_MAX_DYNAMIC_TYPES;
@@ -1061,8 +1072,9 @@ fn parse_json_arguments(inner: &str, depth: usize, mode: TypeParseMode<'_>) -> O
     }
     skip_paths.sort();
     skip_paths.dedup();
-    skip_regexps.sort();
-    skip_regexps.dedup();
+    if !matches!(mode, TypeParseMode::Wire) {
+        skip_regexps.sort_unstable();
+    }
 
     Some(ChType::Json {
         max_dynamic_paths,
@@ -1817,6 +1829,88 @@ mod tuple_field_name_tests {
         ] {
             assert_eq!(parse_ch_type(input), None, "{input}");
         }
+    }
+}
+
+#[cfg(test)]
+mod json_type_tests {
+    use super::*;
+
+    #[test]
+    fn json_type_names_roundtrip() {
+        for (declaration, canonical) in [
+            ("JSON(SKIP `skip`)", "JSON(SKIP skip)"),
+            ("JSON(SKIP `Skip`)", "JSON(SKIP Skip)"),
+            ("JSON(SKIP `SKIP`)", "JSON(SKIP SKIP)"),
+            ("JSON(`skip` UInt8)", "JSON(`skip` UInt8)"),
+            ("JSON(`Skip` UInt8)", "JSON(`Skip` UInt8)"),
+            ("JSON(`SKIP` UInt8)", "JSON(`SKIP` UInt8)"),
+            (
+                "JSON(`REGEXP` UInt8, SKIP `regexp`)",
+                "JSON(REGEXP UInt8, SKIP regexp)",
+            ),
+            ("JSON(SKIP `REGEXP`)", "JSON(SKIP REGEXP)"),
+            (
+                "JSON(`null` UInt8, SKIP `NULL`)",
+                "JSON(`null` UInt8, SKIP `NULL`)",
+            ),
+            (
+                "JSON(`from` UInt8, SKIP `values`)",
+                "JSON(`from` UInt8, SKIP `values`)",
+            ),
+            (
+                "JSON(`a.b` UInt8, SKIP `c.d`)",
+                "JSON(`a.b` UInt8, SKIP `c.d`)",
+            ),
+            (
+                "JSON(a UInt8, max_dynamic_paths=1024, max_dynamic_types=32)",
+                "JSON(a UInt8)",
+            ),
+            (
+                "JSON(SKIP REGEXP 'z.*', SKIP `skip`, SKIP a, SKIP a, c String, b0 UInt8, \
+                 max_dynamic_paths=8, SKIP REGEXP 'a,\\\\d', max_dynamic_types=3, \
+                 SKIP REGEXP 'z.*')",
+                "JSON(max_dynamic_types=3, max_dynamic_paths=8, b0 UInt8, c String, SKIP a, \
+                 SKIP skip, SKIP REGEXP 'a,\\\\d', SKIP REGEXP 'z.*', SKIP REGEXP 'z.*')",
+            ),
+        ] {
+            for (parse, input) in [
+                (parse_ch_type as fn(&str) -> _, declaration),
+                (parse_wire_type, canonical),
+            ] {
+                let ty = parse(input).unwrap_or_else(|| panic!("{input}"));
+                let rendered = ty.to_string();
+                assert_eq!(rendered, canonical, "{input}");
+                assert_eq!(parse(&rendered), Some(ty), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_skip_variant_member_order() {
+        for (prefix, suffix) in [
+            ("", ""),
+            ("Tuple(a ", ")"),
+            ("Map(String, ", ")"),
+            ("Array(", ")"),
+            ("Tuple(a Nullable(", "))"),
+        ] {
+            let first = format!("{prefix}JSON(SKIP a){suffix}");
+            let second = format!("{prefix}JSON(SKIP skip){suffix}");
+            let canonical = format!("Variant({first}, {second})");
+            let declaration = format!("Variant({second}, {first})");
+            let expected = ChType::Variant(vec![
+                parse_ch_type(&first).unwrap(),
+                parse_ch_type(&second).unwrap(),
+            ]);
+            for parsed in [parse_ch_type(&declaration), parse_wire_type(&canonical)] {
+                let ty = parsed.unwrap();
+                assert_eq!(ty, expected, "{canonical}");
+                assert_eq!(ty.to_string(), canonical);
+            }
+        }
+        let nullable = "Nullable(JSON(SKIP skip))";
+        assert_eq!(parse_wire_type(nullable).unwrap().to_string(), nullable);
     }
 }
 

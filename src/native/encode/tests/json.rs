@@ -75,6 +75,32 @@ fn structured_batch() -> ColBatch {
 }
 
 #[test]
+fn rejects_unsorted_skip_regexps_in_both_header_modes() {
+    let batch = ColBatch::new(
+        Schema::new(vec![Field {
+            name: "j".into(),
+            ch_type: crate::native::decode::parse_wire_type(
+                "JSON(SKIP REGEXP 'z', SKIP REGEXP 'a')",
+            )
+            .unwrap(),
+        }]),
+        vec![Column::Json(JsonColumn::text(utf8_column(&[b"{}"])))],
+        1,
+    );
+    let options = EncodeOptions::default();
+    for result in [
+        encode_block(&batch, &options),
+        encode_block_binary_types(&batch, &options),
+    ] {
+        assert!(matches!(
+            result,
+            Err(EncodeError::InconsistentBatch { detail })
+                if detail.contains("unsorted JSON SKIP REGEXP entries")
+        ));
+    }
+}
+
+#[test]
 fn roundtrip_structured_v1_and_v2() {
     // rev 0 selects V1 (structure word 0), rev 54485 selects V2 (word 2). Both
     // carry the shared-data stream, so the buffers must survive unchanged.

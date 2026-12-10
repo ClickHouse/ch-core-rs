@@ -7,6 +7,13 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- Render `JSON(SKIP skip)` with a bare path, matching ClickHouse's Variant
+  member names and order. Preserve repeated `SKIP REGEXP` clauses and keep their
+  order in wire types.
+- A JSON type decoded with unsorted `SKIP REGEXP` entries, for example from a
+  binary type descriptor, no longer re-encodes. Native block encoding rejects
+  unsorted entries in both text and binary header modes with a clear error.
+
 ## v0.3.5
 
 - Preserve the server's Variant discriminator order in Native and TCP blocks,

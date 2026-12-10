@@ -299,9 +299,8 @@ pub enum ChType {
     // order: `max_dynamic_types=M` (only if != 32), `max_dynamic_paths=N` (only
     // if != 1024), the typed paths sorted lexicographically (each `<path>
     // <TypeName>`), the `SKIP <path>` entries sorted, then the `SKIP REGEXP
-    // '<regex>'` entries. Each path is rendered through `backQuoteIfNeed` on the
-    // whole path (a dotted path always quotes, and a path literally named `SKIP`
-    // case-insensitively always quotes).
+    // '<regex>'` entries. Paths use `backQuoteIfNeed` on the whole path.
+    // Only typed paths named `skip` in any case require extra quoting.
     //
     // This is a physical type (`physical_delegate` returns `None`); the runtime
     // typed-path columns, block-local dynamic paths, and shared-data overflow all
@@ -315,7 +314,7 @@ pub enum ChType {
         typed_paths: Vec<(String, ChType)>,
         /// `SKIP <path>` entries, kept sorted lexicographically.
         skip_paths: Vec<String>,
-        /// `SKIP REGEXP '<regex>'` entries, kept sorted.
+        /// `SKIP REGEXP '<regex>'` entries in wire and binary order, sorted for SQL declarations.
         skip_regexps: Vec<String>,
     },
 }
@@ -657,13 +656,12 @@ impl std::fmt::Display for ChType {
 }
 
 /// Render the canonical `JSON` type string (`DataTypeObject::doGetName`,
-/// confirmed at v26.6.1.1193-stable). The bare word `JSON` when no parameter is
-/// non-default and no paths are declared, otherwise `JSON(...)` joining these in
-/// order: `max_dynamic_types=M` (only if != 32), `max_dynamic_paths=N` (only if
-/// != 1024), typed paths sorted (`<path> <TypeName>`), `SKIP <path>` entries
-/// sorted, then `SKIP REGEXP '<regex>'` entries. Each path is quoted through
-/// [`write_json_path`], the regex through [`escape_enum_name`] (the server's
-/// single-quoted string escaping).
+/// confirmed at v26.3.77.6-lts and v26.8.1.2041-lts). Emit just `JSON` when all
+/// parameters are default and no paths are declared. Otherwise emit non-default
+/// limits (`max_dynamic_types` then `max_dynamic_paths`), typed paths, `SKIP`
+/// paths, and `SKIP REGEXP` entries in order. Paths use [`back_quote_if_need`],
+/// with forced quoting for typed paths named `skip` in any case. Regexps use
+/// single-quoted string escaping via [`escape_enum_name`].
 fn write_json(
     f: &mut std::fmt::Formatter<'_>,
     max_dynamic_paths: u32,
@@ -700,31 +698,23 @@ fn write_json(
     }
     for (path, ch_type) in typed_paths {
         sep(f)?;
-        write_json_path(f, path)?;
+        if path.eq_ignore_ascii_case("skip") {
+            write!(f, "`{path}`")?;
+        } else {
+            back_quote_if_need(f, path)?;
+        }
         write!(f, " {ch_type}")?;
     }
     for path in skip_paths {
         sep(f)?;
         write!(f, "SKIP ")?;
-        write_json_path(f, path)?;
+        back_quote_if_need(f, path)?;
     }
     for regex in skip_regexps {
         sep(f)?;
         write!(f, "SKIP REGEXP '{}'", escape_enum_name(regex))?;
     }
     write!(f, ")")
-}
-
-/// Write one `JSON` path, backtick-quoting it when the server's `backQuoteIfNeed`
-/// would (see [`is_bare_identifier`]) or when the whole path is the JSON keyword
-/// `SKIP` (case-insensitive), which the server always quotes as a typed/skip path
-/// name (confirmed at v26.6.1.1193-stable).
-fn write_json_path(f: &mut std::fmt::Formatter<'_>, path: &str) -> std::fmt::Result {
-    if is_bare_identifier(path) && !path.eq_ignore_ascii_case("skip") {
-        write!(f, "{path}")
-    } else {
-        write!(f, "`{}`", escape_back_quoted(path))
-    }
 }
 
 /// Render a `Nested(name1 T1, ...)` type string: the fields joined by `, `

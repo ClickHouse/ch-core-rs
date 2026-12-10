@@ -4196,6 +4196,25 @@ fn insert_rejects_variant_reordered_against_insert_schema() {
 }
 
 #[test]
+fn insert_checks_variant_order_with_unsorted_json_skip_regexps() {
+    let schema_type = "Variant(JSON(SKIP REGEXP 'a', SKIP REGEXP 'b'), JSON(SKIP c))";
+    let schema = zero_row_block(&[("v", schema_type)]);
+    let block_type = "Variant(JSON(SKIP c), JSON(SKIP REGEXP 'b', SKIP REGEXP 'a'))";
+    let block = zero_row_block(&[("v", block_type)]);
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    assert_variant_order_mismatch(&mut engine, &block, "v", block_type, schema_type);
+
+    for block_type in [
+        "Variant(JSON(SKIP REGEXP 'b', SKIP REGEXP 'a'), JSON(SKIP c))",
+        "Variant(JSON(SKIP c), JSON(SKIP REGEXP 'b', SKIP REGEXP 'b', SKIP REGEXP 'a'))",
+    ] {
+        let block = zero_row_block(&[("v", block_type)]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+}
+
+#[test]
 fn insert_accepts_variant_in_insert_schema_order_and_other_differences() {
     let schema = zero_row_block(&[
         ("id", "UInt8"),
