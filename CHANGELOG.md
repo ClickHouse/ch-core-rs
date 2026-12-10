@@ -7,6 +7,8 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+## v0.3.5
+
 - Preserve the server's Variant discriminator order in Native and TCP blocks,
   including Dynamic V1/V2 type tables and binary type descriptors. Add
   `parse_wire_type` for insert schemas and `native_header_columns` for exact
