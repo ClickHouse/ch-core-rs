@@ -21,9 +21,9 @@ version; patch releases remain backward compatible.
   which can swap keyword Tuple children on servers before 26.5. Set
   `flattened_dynamic` to keep their order.
 - `ch-tcp-proto`: `insert_data` rejects a block whose Variant has the same
-  members as the InsertSchema column in a different order, with the new
-  `InsertBlockError::VariantOrderMismatch`. Blocks queued before InsertSchema
-  and Dynamic member order are not checked.
+  members as the InsertSchema column of the same name in a different order,
+  with the new `InsertBlockError::VariantOrderMismatch`. Blocks queued before
+  InsertSchema and Dynamic member order are not checked.
 - Binary Variant descriptors with more than 255 alternatives fail before
   decoding the alternatives.
 

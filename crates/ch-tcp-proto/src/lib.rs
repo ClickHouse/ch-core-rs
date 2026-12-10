@@ -1172,9 +1172,9 @@ pub struct Connection {
     active_query_early_insert_data: bool,
     /// Whether the INSERT terminator was queued before the sample block.
     active_query_early_insert_finish: bool,
-    /// InsertSchema types and raw text of the columns that contain a
-    /// Variant, by position. `None` when no column contains one.
-    insert_variant_schema: Option<Vec<Option<(String, ChType)>>>,
+    /// InsertSchema name, raw type text and type of each column that
+    /// contains a Variant. `None` when no column contains one.
+    insert_variant_schema: Option<Vec<VariantSchemaColumn>>,
     /// The error that moved the engine to `Failed(Protocol)`, returned again
     /// by `finish`.
     protocol_error: Option<ProtocolError>,
@@ -1640,9 +1640,9 @@ impl Connection {
     /// - [`ProtocolError::InvalidInsertBlock`] if the payload is oversized,
     ///   malformed, truncated, concatenated, or has no columns; the
     ///   [`InsertBlockError`] says which.
-    ///   After InsertSchema, a block column whose Variant has the schema
-    ///   column's members in a different order fails with
-    ///   [`InsertBlockError::VariantOrderMismatch`]. This applies at any
+    ///   After InsertSchema, a block column whose Variant has the members
+    ///   of the schema column with the same name in a different order fails
+    ///   with [`InsertBlockError::VariantOrderMismatch`]. This applies at any
     ///   depth, including JSON typed paths. Other type differences are left
     ///   to the server. Blocks queued before InsertSchema and Dynamic member
     ///   order are not checked. When the schema has a Variant column, the
@@ -2886,19 +2886,29 @@ fn decode_options(revision: u64) -> DecodeOptions {
     options
 }
 
-/// Parse the InsertSchema columns that contain a Variant, by position.
+struct VariantSchemaColumn {
+    name: String,
+    type_name: String,
+    ch_type: ChType,
+}
+
+/// Parse the InsertSchema columns that contain a Variant.
 /// Returns `None` when no column contains one.
-fn insert_variant_schema(schema: &[u8], revision: u64) -> Option<Vec<Option<(String, ChType)>>> {
+fn insert_variant_schema(schema: &[u8], revision: u64) -> Option<Vec<VariantSchemaColumn>> {
     let columns: Vec<_> = native_header_columns(schema, &decode_options(revision))
         .ok()?
         .into_iter()
-        .map(|(_, type_name)| {
+        .filter_map(|(name, type_name)| {
             parse_wire_type(&type_name)
                 .filter(contains_variant)
-                .map(|ch_type| (type_name, ch_type))
+                .map(|ch_type| VariantSchemaColumn {
+                    name,
+                    type_name,
+                    ch_type,
+                })
         })
         .collect();
-    columns.iter().any(Option::is_some).then_some(columns)
+    (!columns.is_empty()).then_some(columns)
 }
 
 fn contains_variant(ch_type: &ChType) -> bool {
@@ -2916,29 +2926,30 @@ fn contains_variant(ch_type: &ChType) -> bool {
     }
 }
 
-/// Reject a block column whose Variant reorders the InsertSchema members.
-/// Every other type difference is left to the server.
+/// Reject a block column whose Variant reorders the members of the
+/// InsertSchema column with the same name. Every other type difference is
+/// left to the server.
 fn check_variant_order(
     block: &[u8],
     revision: u64,
-    schema: &[Option<(String, ChType)>],
+    schema: &[VariantSchemaColumn],
 ) -> Result<(), ProtocolError> {
     let columns = native_header_columns(block, &decode_options(revision)).map_err(|error| {
         ProtocolError::InvalidInsertBlock(InsertBlockError::Decode(Arc::new(error)))
     })?;
-    for ((column, type_name), schema) in columns.into_iter().zip(schema) {
-        let Some((schema_type_name, schema_type)) = schema else {
+    for (column, type_name) in columns {
+        let Some(schema) = schema.iter().find(|schema| schema.name == column) else {
             continue;
         };
         let Some(block_type) = parse_wire_type(&type_name) else {
             continue;
         };
-        if variant_reordered(&block_type, schema_type) {
+        if variant_reordered(&block_type, &schema.ch_type) {
             return Err(ProtocolError::InvalidInsertBlock(
                 InsertBlockError::VariantOrderMismatch {
                     column,
                     block_type: type_name,
-                    schema_type: schema_type_name.clone(),
+                    schema_type: schema.type_name.clone(),
                 },
             ));
         }
@@ -2947,7 +2958,7 @@ fn check_variant_order(
 }
 
 /// Whether `block` has a Variant whose members match the `schema` Variant
-/// at the same position in a different order.
+/// at the same place in the type in a different order.
 fn variant_reordered(block: &ChType, schema: &ChType) -> bool {
     match (block, schema) {
         (ChType::Variant(left), ChType::Variant(right)) => {
@@ -3015,6 +3026,34 @@ fn same_ignoring_variant_order(left: &ChType, right: &ChType) -> bool {
                 inner: right,
             },
         ) => left_func == right_func && same_ignoring_variant_order(left, right),
+        (
+            ChType::Json {
+                max_dynamic_paths: left_paths,
+                max_dynamic_types: left_types,
+                typed_paths: left,
+                skip_paths: left_skip,
+                skip_regexps: left_regexps,
+            },
+            ChType::Json {
+                max_dynamic_paths: right_paths,
+                max_dynamic_types: right_types,
+                typed_paths: right,
+                skip_paths: right_skip,
+                skip_regexps: right_regexps,
+            },
+        ) => {
+            left_paths == right_paths
+                && left_types == right_types
+                && left_skip == right_skip
+                && left_regexps == right_regexps
+                && left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((left_path, left), (right_path, right))| {
+                        left_path == right_path && same_ignoring_variant_order(left, right)
+                    })
+        }
         (ChType::Map(left_key, left_value), ChType::Map(right_key, right_value)) => {
             same_ignoring_variant_order(left_key, right_key)
                 && same_ignoring_variant_order(left_value, right_value)

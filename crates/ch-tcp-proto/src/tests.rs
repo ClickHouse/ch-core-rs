@@ -4170,6 +4170,10 @@ fn insert_rejects_variant_reordered_against_insert_schema() {
             "JSON(a Variant(UInt64, String))",
             "JSON(a Variant(String, UInt64))",
         ),
+        (
+            "Variant(JSON(a Variant(UInt64, String)), String)",
+            "Variant(String, JSON(a Variant(String, UInt64)))",
+        ),
     ] {
         let schema = zero_row_block(&[("id", "UInt8"), ("v", schema_type), ("d", "Dynamic")]);
         let mut engine = inserting_engine_with_schema(&schema, false);
@@ -4221,11 +4225,50 @@ fn insert_accepts_variant_in_insert_schema_order_and_other_differences() {
         assert_eq!(&engine.take_output()[2..], block);
     }
 
+    let schema = zero_row_block(&[("v", "Variant(JSON(a Variant(UInt64, String)), String)")]);
+    for v_type in [
+        "Variant(String, JSON(max_dynamic_paths=10, a Variant(String, UInt64)))",
+        "Variant(String, JSON(a Variant(String, UInt64), SKIP b))",
+    ] {
+        let mut engine = inserting_engine_with_schema(&schema, false);
+        let block = zero_row_block(&[("v", v_type)]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+
     let schema = zero_row_block(&[("s", "String"), ("v", "Variant(UInt64, String)")]);
     let mut engine = inserting_engine_with_schema(&schema, false);
     let block = two_row_variant_block("Variant(UInt64, String)");
     engine.insert_data(&block).unwrap();
     assert_eq!(&engine.take_output()[2..], block);
+}
+
+#[test]
+fn insert_pairs_variant_columns_with_insert_schema_by_name() {
+    let schema = zero_row_block(&[
+        ("id", "UInt8"),
+        ("a", "Variant(String, UInt64)"),
+        ("b", "Variant(UInt64, String)"),
+    ]);
+
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    let block = zero_row_block(&[
+        ("id", "UInt8"),
+        ("b", "Variant(UInt64, String)"),
+        ("a", "Variant(String, UInt64)"),
+    ]);
+    engine.insert_data(&block).unwrap();
+    assert_eq!(&engine.take_output()[2..], block);
+
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    let block = zero_row_block(&[("a", "Variant(UInt64, String)")]);
+    assert_variant_order_mismatch(
+        &mut engine,
+        &block,
+        "a",
+        "Variant(UInt64, String)",
+        "Variant(String, UInt64)",
+    );
 }
 
 #[test]
