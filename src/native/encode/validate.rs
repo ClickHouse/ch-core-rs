@@ -15,7 +15,7 @@ use crate::native::aggregate_function::{
 use crate::native::protocol::MAX_TYPE_DEPTH;
 use crate::native::type_parser::{
     decimal_bits_from_precision, is_simple_aggregate_func_spelling, is_valid_variant_alternative,
-    low_cardinality_dict_value_type, parse_wire_type, resolves_to_nothing,
+    low_cardinality_dict_value_type, parse_text_header, parse_wire_type, resolves_to_nothing,
     unsupported_encode_header_type_name,
 };
 use crate::schema::{ChType, Field, QBitElementType, GEOMETRY_EXPANSION_DEPTH};
@@ -206,7 +206,7 @@ fn validate_column_once<'a>(
         return Err(column_error(field, value_type));
     }
 
-    // The rendered type string must round-trip through the decoder's parser. Some
+    // The rendered type string must round-trip through the text-header parser. Some
     // `ChType`s are constructible that render a header this crate's own parser and
     // the server reject (`FixedString(0)`, a `DateTime64`/`Time64` precision
     // above 9, a timezone whose bytes break the type grammar); catching it here
@@ -216,12 +216,14 @@ fn validate_column_once<'a>(
     // This validates the type inside a `Nullable` wrapper too, since
     // `Display`/`parse` are total on the wrapper.
     let rendered = field.ch_type.to_string();
-    if parse_wire_type(&rendered).as_ref() != Some(&field.ch_type) {
+    if parse_text_header(&rendered).as_ref() != Some(&field.ch_type) {
+        let reason = if parse_wire_type(&rendered).as_ref() == Some(&field.ch_type) {
+            "has unsorted JSON SKIP REGEXP entries, which must be sorted for Native block encoding"
+        } else {
+            "does not round-trip through the type parser"
+        };
         return Err(EncodeError::InconsistentBatch {
-            detail: format!(
-                "column {:?} type {rendered} does not round-trip through the type parser; the server would reject this header",
-                field.name
-            ),
+            detail: format!("column {:?} type {rendered} {reason}", field.name),
         });
     }
 

@@ -1728,6 +1728,153 @@ fn variant_keyword_member_order_roundtrips_through_server() {
 }
 
 #[test]
+#[ignore = "requires a live ClickHouse server; run on 26.3 and 26.8"]
+fn json_skip_type_names_match_server() {
+    let server = Server::from_env();
+    let version = server.select("SELECT version() FORMAT TSVRaw");
+    let legacy_quoting = version.starts_with(b"26.3.");
+    let mut declarations = vec![
+        "JSON(a UInt8, max_dynamic_types=32, max_dynamic_paths=1024)".to_owned(),
+        "JSON(max_dynamic_paths=8, SKIP REGEXP 'z.*', SKIP `skip`, SKIP a, SKIP a, \
+         c String, b0 UInt8, SKIP REGEXP 'a,\\\\d', max_dynamic_types=3, SKIP REGEXP 'z.*')"
+            .to_owned(),
+        "Nullable(JSON(SKIP Skip))".to_owned(),
+    ];
+    for path in [
+        "skip", "Skip", "SKIP", "null", "from", "values", "a.b", "REGEXP",
+    ] {
+        declarations.push(format!("JSON(`{path}` UInt8)"));
+        declarations.push(format!("JSON(SKIP `{path}`)"));
+    }
+    let mut mismatches = Vec::new();
+    for declaration in declarations {
+        let literal = declaration.replace('\\', "\\\\").replace('\'', "\\'");
+        let name = server.select(&format!(
+            "SELECT toTypeName(defaultValueOfTypeName('{literal}')) \
+             SETTINGS print_pretty_type_names=0 FORMAT TSVRaw"
+        ));
+        let name = std::str::from_utf8(&name)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        // Core uses the newer keyword quoting for paths 26.3 prints bare.
+        let expected = match (legacy_quoting, name) {
+            (true, "JSON(SKIP from)") => "JSON(SKIP `from`)",
+            (true, "JSON(SKIP values)") => "JSON(SKIP `values`)",
+            (true, "JSON(from UInt8)") => "JSON(`from` UInt8)",
+            (true, "JSON(values UInt8)") => "JSON(`values` UInt8)",
+            _ => name,
+        };
+        for ty in [
+            parse_ch_type(&declaration).unwrap(),
+            parse_wire_type(name).unwrap(),
+        ] {
+            if ty.to_string() != expected {
+                mismatches.push((name.to_owned(), ty.to_string()));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+#[ignore = "requires a live ClickHouse server; run on 26.3 and 26.8"]
+fn json_skip_variant_member_order_matches_server() {
+    let server = Server::from_env();
+    let table = "ch_core_rs_json_skip_variant_order_test";
+    let mut failures = Vec::new();
+    for (prefix, suffix, wrap_value) in [
+        ("", "", "{}"),
+        ("Tuple(a ", ")", "tuple({})"),
+        ("Map(String, ", ")", "map('k', {})"),
+        ("Array(", ")", "[{}]"),
+        ("Tuple(a Nullable(", "))", "tuple({})"),
+    ] {
+        let first = format!("{prefix}JSON(SKIP a){suffix}");
+        let second = format!("{prefix}JSON(SKIP skip){suffix}");
+        let declaration = format!("Variant({second}, {first})");
+        let server_name = server.select(&format!(
+            "SELECT toTypeName(defaultValueOfTypeName('{declaration}')) \
+             SETTINGS print_pretty_type_names=0 FORMAT TSVRaw"
+        ));
+        let server_name = std::str::from_utf8(&server_name).unwrap().trim_end();
+        assert_eq!(server_name, format!("Variant({first}, {second})"));
+        let values = server.select(&format!(
+            "SELECT CAST({left}, '{first}') AS first, CAST({right}, '{second}') AS second FORMAT Native",
+            left = wrap_value.replace("{}", "'{\"p\":13}'::JSON"),
+            right = wrap_value.replace("{}", "'{\"p\":79}'::JSON"),
+        ));
+        let values = decode_all_bytes(&values, &DecodeOptions::default()).unwrap();
+        let values = &values.chunks[0];
+        server.ddl(&format!("DROP TABLE IF EXISTS {table}"));
+        server.ddl_with_params(
+            &format!("CREATE TABLE {table} (id UInt8, v {declaration}) ENGINE = Memory"),
+            "?allow_suspicious_variant_types=1",
+        );
+        for (source, ch_type) in [
+            ("logical", parse_ch_type(&declaration).unwrap()),
+            ("wire", parse_wire_type(server_name).unwrap()),
+        ] {
+            let ChType::Variant(alternatives) = &ch_type else {
+                panic!("expected Variant");
+            };
+            let mut ids = [0; 2];
+            let children = alternatives
+                .iter()
+                .enumerate()
+                .map(|(child, ty)| {
+                    let row = values
+                        .schema
+                        .fields
+                        .iter()
+                        .position(|field| &field.ch_type == ty)
+                        .unwrap();
+                    ids[row] = child as u8;
+                    values.column(row).clone()
+                })
+                .collect();
+            let rendered = ch_type.to_string();
+            let batch = ColBatch::new(
+                Schema::new(vec![
+                    Field {
+                        name: "id".into(),
+                        ch_type: ChType::UInt8,
+                    },
+                    Field {
+                        name: "v".into(),
+                        ch_type,
+                    },
+                ]),
+                vec![
+                    Column::UInt8(PrimitiveColumn::new(vec![1, 2])),
+                    Column::Variant(VariantColumn::try_new(&ids, children).unwrap()),
+                ],
+                2,
+            );
+            server.insert_native_into(
+                table,
+                &encode_block(&batch, &EncodeOptions::default()).unwrap(),
+            );
+            let tags = server.select(&format!(
+                "SELECT toString(variantType(v)) FROM {table} ORDER BY id \
+                 SETTINGS print_pretty_type_names=0 FORMAT TSVRaw"
+            ));
+            server.ddl(&format!("TRUNCATE TABLE {table}"));
+            if rendered != server_name || tags != format!("{first}\n{second}\n").as_bytes() {
+                failures.push((
+                    source,
+                    server_name.to_owned(),
+                    rendered,
+                    String::from_utf8(tags).unwrap(),
+                ));
+            }
+        }
+        server.ddl(&format!("DROP TABLE {table}"));
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 #[ignore = "requires a live ClickHouse server matching .server-ref; run with --ignored"]
 fn insert_roundtrips_through_server() {
     let server = Server::from_env();

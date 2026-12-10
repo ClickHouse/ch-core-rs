@@ -13,7 +13,9 @@ pub(crate) use scan::BinaryTypeScanner;
 
 use crate::native::aggregate_function::aggregate_state_codec;
 use crate::native::protocol::MAX_TYPE_DEPTH;
-use crate::native::type_parser::{parse_ch_type, parse_wire_type, resolves_to_nothing};
+use crate::native::type_parser::{
+    parse_ch_type, parse_text_header, parse_wire_type, resolves_to_nothing,
+};
 use crate::native::varint::{write_varint, ByteReader};
 use crate::schema::{
     ChType, IntervalKind, QBitElementType, JSON_MAX_DYNAMIC_PATHS, JSON_MAX_DYNAMIC_TYPES,
@@ -200,7 +202,7 @@ fn read_binary_type_inner(
             // `read_binary_type` still renders and reparses the complete
             // constructed type afterward, applying this crate's aggregate
             // MAX_TYPE_DEPTH safety cap before any body traversal.
-            parse_wire_type(&name).ok_or(BinaryTypeError::Unsupported(name))?
+            parse_text_header(&name).ok_or(BinaryTypeError::Unsupported(name))?
         }
         0x2d => ChType::Bool,
         0x2e => read_simple_aggregate_function(reader, depth, complexity)?,
@@ -398,10 +400,9 @@ fn read_nested(
 /// list of skip paths, and a VarUInt-counted list of skip regexps.
 ///
 /// The server iterates an `unordered_map`/`set` here, so paths arrive in
-/// arbitrary order. This canonicalizes into the sorted [`ChType::Json`] form
-/// (duplicate typed paths collapse, last wins; duplicate skip entries collapse)
-/// so the outer round-trip through `parse_wire_type` accepts it, matching how the
-/// server accepts any order on its own read side.
+/// arbitrary order. Typed and skip paths are sorted and deduplicated. Regexps
+/// keep their order and duplicates as in `decodeDataTypeImpl` at v26.3.77.6-lts
+/// and v26.8.1.2041-lts.
 fn read_json(
     reader: &mut ByteReader,
     depth: usize,
@@ -447,9 +448,9 @@ fn read_json(
     }
 
     let regexp_count = read_count(reader, "JSON skip regexps")?;
-    let mut skip_regexps = std::collections::BTreeSet::<String>::new();
+    let mut skip_regexps = Vec::new();
     for _ in 0..regexp_count {
-        skip_regexps.insert(reader.read_varint_string()?);
+        skip_regexps.push(reader.read_varint_string()?);
     }
 
     Ok(ChType::Json {
@@ -457,7 +458,7 @@ fn read_json(
         max_dynamic_types,
         typed_paths: typed.into_iter().collect(),
         skip_paths: skip_paths.into_iter().collect(),
-        skip_regexps: skip_regexps.into_iter().collect(),
+        skip_regexps,
     })
 }
 
@@ -778,10 +779,8 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
             }
         }
         // JSON (tag 0x30): the serialization-version byte (0), then
-        // max_dynamic_paths (VarUInt), max_dynamic_types (raw u8), and the sorted
-        // typed-path / skip-path / skip-regexp lists. The ChType keeps these
-        // sorted, so the descriptor is emitted deterministically; the server
-        // accepts any order on read since it rebuilds maps.
+        // max_dynamic_paths (VarUInt), max_dynamic_types (raw u8), then the
+        // typed-path, skip-path, and skip-regexp lists in their stored order.
         ChType::Json {
             max_dynamic_paths,
             max_dynamic_types,
@@ -1153,6 +1152,33 @@ mod tests {
                 func: "anyLast".into(),
                 inner: Box::new(ChType::String),
             }
+        );
+    }
+
+    #[test]
+    fn json_binary_descriptor_preserves_skip_regexp_order_and_duplicates() {
+        let mut bytes = vec![0x30, 0x00];
+        write_varint(&mut bytes, 1024);
+        bytes.push(32);
+        write_varint(&mut bytes, 0); // typed paths
+        write_varint(&mut bytes, 0); // skip paths
+        write_varint(&mut bytes, 3);
+        for regexp in [b"z.*", b"a.*", b"z.*"] {
+            write_string(&mut bytes, regexp);
+        }
+        let ty = read_binary_type(&mut ByteReader::new(&bytes)).unwrap();
+        let rendered = ty.to_string();
+        assert_eq!(
+            rendered,
+            "JSON(SKIP REGEXP 'z.*', SKIP REGEXP 'a.*', SKIP REGEXP 'z.*')"
+        );
+        assert_eq!(parse_wire_type(&rendered), Some(ty));
+
+        let mut custom = vec![0x2c];
+        write_string(&mut custom, rendered.as_bytes());
+        assert_eq!(
+            read_binary_type(&mut ByteReader::new(&custom)).unwrap(),
+            parse_ch_type(&rendered).unwrap(),
         );
     }
 

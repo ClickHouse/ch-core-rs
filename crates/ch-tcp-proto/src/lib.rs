@@ -2962,7 +2962,11 @@ fn check_variant_order(
 fn variant_reordered(block: &ChType, schema: &ChType) -> bool {
     match (block, schema) {
         (ChType::Variant(left), ChType::Variant(right)) => {
-            left != right && same_members(left, right)
+            left != right
+                && same_members(left, right)
+                && left.iter().zip(right).any(|(left, right)| {
+                    !same_ignoring_variant_order(left, right) || variant_reordered(left, right)
+                })
         }
         (ChType::Nullable(left), ChType::Nullable(right))
         | (ChType::LowCardinality(left), ChType::LowCardinality(right))
@@ -3045,8 +3049,15 @@ fn same_ignoring_variant_order(left: &ChType, right: &ChType) -> bool {
             left_paths == right_paths
                 && left_types == right_types
                 && left_skip == right_skip
-                && left_regexps == right_regexps
                 && left.len() == right.len()
+                && (left_regexps == right_regexps
+                    || (left_regexps.len() == right_regexps.len() && {
+                        let mut left = left_regexps.iter().collect::<Vec<_>>();
+                        let mut right = right_regexps.iter().collect::<Vec<_>>();
+                        left.sort_unstable();
+                        right.sort_unstable();
+                        left == right
+                    }))
                 && left
                     .iter()
                     .zip(right)
