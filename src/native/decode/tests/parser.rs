@@ -721,6 +721,42 @@ fn test_parse_ch_type_tuple() {
             (Some("g`h".to_string()), ChType::Int8),
         ]))
     );
+    // Double-quoted names parse equivalently to backtick-quoted names,
+    // including doubled `""`, backslash escapes, spaces, and commas.
+    assert_eq!(
+        parse_ch_type(r#"Tuple("a  b" Int8, "c,d" Int8, "e\"f" Int8, "g""h" Int8)"#),
+        Some(ChType::Tuple(vec![
+            (Some("a  b".to_string()), ChType::Int8),
+            (Some("c,d".to_string()), ChType::Int8),
+            (Some("e\"f".to_string()), ChType::Int8),
+            (Some("g\"h".to_string()), ChType::Int8),
+        ]))
+    );
+    assert_eq!(
+        parse_ch_type(r#"Array(Tuple("a" Int8))"#),
+        Some(ChType::Array(Box::new(ChType::Tuple(vec![(
+            Some("a".to_string()),
+            ChType::Int8,
+        )]))))
+    );
+    assert_eq!(
+        parse_ch_type(r#"Map(String, Tuple("a" Int8))"#),
+        Some(ChType::Map(
+            Box::new(ChType::String),
+            Box::new(ChType::Tuple(vec![(Some("a".to_string()), ChType::Int8,)])),
+        ))
+    );
+    assert_eq!(
+        parse_ch_type(r#"Nullable(Tuple("a" Int8))"#),
+        Some(ChType::Nullable(Box::new(ChType::Tuple(vec![(
+            Some("a".to_string()),
+            ChType::Int8,
+        )]))))
+    );
+    assert_eq!(
+        parse_ch_type(r#"Variant(Tuple("a" Int8), Tuple(b String))"#),
+        parse_ch_type("Variant(Tuple(`a` Int8), Tuple(b String))")
+    );
     // Keyword names arrive backtick-quoted from the server.
     assert_eq!(
         parse_ch_type("Tuple(`select` Int8)"),
@@ -765,12 +801,15 @@ fn test_parse_ch_type_tuple() {
     for bad in [
         "Tuple(`a Int8)",
         "Tuple(`a`)",
+        "Tuple(\"a Int8)",
+        "Tuple(\"a\")",
         "Tuple(a )",
         "Tuple(Int32,, String)",
         "Tuple(Int32, )",
         "Tuple(Int32))",
         "Tuple(NotAType)",
         "Tuple(`a\\",
+        "Tuple(\"a\\",
     ] {
         assert_eq!(parse_ch_type(bad), None, "should reject {bad:?}");
     }
@@ -1355,6 +1394,13 @@ fn test_parse_ch_type_nested() {
                 "c".to_string(),
                 ChType::Array(Box::new(ChType::Nullable(Box::new(ChType::String)))),
             ),
+        ]))
+    );
+    assert_eq!(
+        parse_ch_type(r#"Nested("a b" UInt32, "c,d" Int8)"#),
+        Some(ChType::Nested(vec![
+            ("a b".to_string(), ChType::UInt32),
+            ("c,d".to_string(), ChType::Int8),
         ]))
     );
 }
