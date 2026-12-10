@@ -2667,7 +2667,10 @@ these in order: `max_dynamic_types=M` (only when != 32), `max_dynamic_paths=N`
 and binary descriptors. SQL declarations sort them. Both preserve duplicates.
 Both `encode_block` and `encode_block_binary_types` reject unsorted regexps
 with `InconsistentBatch`. SQL header parsing sorts regexps, which can change
-Variant member order.
+Variant member order. A binary header keeps the order and the server accepts
+it, so the binary-mode rejection is stricter than the server. It stays because
+encode validation is shared by both modes and does not know the header mode.
+Only a type decoded from a binary descriptor can carry unsorted regexps.
 Quoting applies to the whole path, so `a.b` prints as `` `a.b` ``. Typed
 paths named `skip` in any case are backtick-quoted. `SKIP` clauses use
 `backQuoteIfNeed`, so `JSON(SKIP skip)` prints bare. Core follows the 26.8
