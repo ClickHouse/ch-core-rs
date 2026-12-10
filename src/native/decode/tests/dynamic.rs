@@ -36,27 +36,142 @@ fn flattened_prefix(types: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn dynamic_rejects_legacy_keyword_names_that_change_discriminators() {
-    let types = ["Tuple(a UInt8)", "Tuple(values UInt8)"];
+fn dynamic_decode_rejects_table_crossing_shared_variant_boundary() {
+    use crate::native::stream_decoder::BlockScanner;
+
     for version in [1, 2] {
-        let mut prefix = direct_prefix(version, &types);
-        prefix.extend_from_slice(&[2, 13]);
-        let data = BlockBuilder::new()
+        let mut body = direct_prefix(version, &["String", "Int8"]);
+        body.push(u8::MAX);
+        let text = BlockBuilder::new()
             .header(1, 1)
             .column_header("v", "Dynamic")
-            .raw_bytes(&prefix)
+            .raw_bytes(&body)
+            .build();
+        let mut binary_body = version.to_le_bytes().to_vec();
+        if version == 1 {
+            write_varint(&mut binary_body, 2);
+        }
+        write_varint(&mut binary_body, 2);
+        crate::native::type_binary::write_binary_type(&mut binary_body, &ChType::String);
+        crate::native::type_binary::write_binary_type(&mut binary_body, &ChType::Int8);
+        binary_body.extend_from_slice(&0u64.to_le_bytes());
+        binary_body.push(u8::MAX);
+        let binary = BlockBuilder::new()
+            .header(1, 1)
+            .raw_bytes(&[1, b'v', 0x2b, 32])
+            .raw_bytes(&binary_body)
             .build();
         let options = DecodeOptions::default();
         assert!(matches!(
-            decode_all_bytes(&data, &options),
-            Err(DecodeError::UnsupportedType { .. })
+            decode_all_bytes(&text, &options),
+            Err(DecodeError::InvalidDynamic { .. })
         ));
         assert!(matches!(
-            crate::native::stream_decoder::BlockScanner::new(options).scan(&data),
-            Err(DecodeError::UnsupportedType { .. })
+            decode_all_bytes_binary_types(&binary, &options),
+            Err(DecodeError::InvalidDynamic { .. })
+        ));
+        assert!(matches!(
+            BlockScanner::new(options.clone()).scan(&text),
+            Err(DecodeError::InvalidDynamic { .. })
+        ));
+        assert!(matches!(
+            BlockScanner::new_binary_types(options).scan(&binary),
+            Err(DecodeError::InvalidDynamic { .. })
         ));
     }
+}
 
+#[test]
+fn dynamic_preserves_legacy_direct_table_order() {
+    use crate::native::encode::{encode_block, encode_block_binary_types, EncodeOptions};
+    use crate::native::stream_decoder::{BlockBoundary, BlockScanner};
+
+    let types = ["Int8", "Tuple(a UInt8)", "Tuple(values UInt8)"];
+    for version in [1u64, 2] {
+        for binary in [false, true] {
+            let revision = if version == 1 { 0 } else { 54473 };
+            let mut builder = BlockBuilder::new().revision(revision).header(1, 4);
+            let mut prefix = if binary {
+                builder = builder.raw_bytes(&[1, b'v', 0x2b, 32]);
+                if revision > 0 {
+                    builder = builder.raw_bytes(&[0]);
+                }
+                let mut prefix = version.to_le_bytes().to_vec();
+                if version == 1 {
+                    write_varint(&mut prefix, types.len() as u64);
+                }
+                write_varint(&mut prefix, types.len() as u64);
+                for name in types {
+                    let ty = parse_ch_type(name).unwrap();
+                    crate::native::type_binary::write_binary_type(&mut prefix, &ty);
+                }
+                prefix.extend_from_slice(&0u64.to_le_bytes());
+                prefix
+            } else {
+                builder = builder.column_header("v", "Dynamic");
+                direct_prefix(version, &types)
+            };
+            // Global slots: Int8, SharedVariant, Tuple(a), Tuple(values).
+            prefix.extend_from_slice(&[3, 2, 0, 1, 50, 2, 0x02, 101, 13, 79]);
+            let data = builder.raw_bytes(&prefix).build();
+            let options = DecodeOptions {
+                protocol_revision: revision,
+                ..DecodeOptions::default()
+            };
+            let decode = |data: &[u8]| {
+                if binary {
+                    decode_all_bytes_binary_types(data, &options)
+                } else {
+                    decode_all_bytes(data, &options)
+                }
+            };
+            let mut scanner = if binary {
+                BlockScanner::new_binary_types(options.clone())
+            } else {
+                BlockScanner::new(options.clone())
+            };
+            let decoded = decode(&data).unwrap();
+            for end in 0..data.len() {
+                assert_eq!(scanner.scan(&data[..end]).unwrap(), BlockBoundary::NeedMore);
+            }
+            assert!(
+                matches!(scanner.scan(&data).unwrap(), BlockBoundary::Complete { consumed, .. } if consumed == data.len())
+            );
+            let dynamic = as_dynamic(decoded.chunks[0].column(0));
+            assert_eq!(dynamic.type_ids, [3, 2, 0, 1]);
+            let DynamicChild::Shared(shared) = &dynamic.children[1] else {
+                panic!("expected SharedVariant at discriminator 1");
+            };
+            assert_eq!(shared.value(0), [0x02, 101]);
+            for (index, name, expected) in [(2, types[1], 13), (3, types[2], 79)] {
+                let DynamicChild::Typed {
+                    ch_type,
+                    values: Column::Tuple(tuple),
+                } = &dynamic.children[index]
+                else {
+                    panic!("expected a typed Tuple child");
+                };
+                assert_eq!(*ch_type, parse_ch_type(name).unwrap());
+                let Column::UInt8(value) = &tuple.fields[0] else {
+                    panic!("expected UInt8 field");
+                };
+                assert_eq!(value.values, [expected]);
+            }
+            let encode_options = EncodeOptions {
+                protocol_revision: revision,
+                ..EncodeOptions::default()
+            };
+            let bytes = if binary {
+                encode_block_binary_types(&decoded.chunks[0], &encode_options)
+            } else {
+                encode_block(&decoded.chunks[0], &encode_options)
+            }
+            .unwrap();
+            let roundtrip = decode(&bytes).unwrap();
+            assert_eq!(as_dynamic(roundtrip.chunks[0].column(0)), dynamic);
+        }
+    }
+    let types = ["Tuple(a UInt8)", "Tuple(values UInt8)"];
     let mut prefix = flattened_prefix(&types);
     prefix.extend_from_slice(&[1, 13]);
     let data = BlockBuilder::new()
@@ -81,33 +196,7 @@ fn dynamic_rejects_legacy_keyword_names_that_change_discriminators() {
 }
 
 #[test]
-fn dynamic_rejects_binary_table_out_of_canonical_order() {
-    let mut body = 2u64.to_le_bytes().to_vec();
-    write_varint(&mut body, 2);
-    for name in ["a", "values"] {
-        let ty = ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]);
-        crate::native::type_binary::write_binary_type(&mut body, &ty);
-    }
-    body.extend_from_slice(&0u64.to_le_bytes());
-    body.extend_from_slice(&[2, 13]);
-    let data = BlockBuilder::new()
-        .header(1, 1)
-        .raw_bytes(&[1, b'v', 0x2b, 2])
-        .raw_bytes(&body)
-        .build();
-    let options = DecodeOptions::default();
-    assert!(matches!(
-        decode_all_bytes_binary_types(&data, &options),
-        Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == "Dynamic(max_types=2)"
-    ));
-    assert!(matches!(
-        crate::native::stream_decoder::BlockScanner::new_binary_types(options).scan(&data),
-        Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == "Dynamic(max_types=2)"
-    ));
-}
-
-#[test]
-fn dynamic_rejects_binary_entry_with_nested_variant_out_of_order() {
+fn dynamic_preserves_binary_entry_with_nested_variant() {
     let mut body = 2u64.to_le_bytes().to_vec();
     write_varint(&mut body, 1);
     let alternatives = ["a", "values"]
@@ -115,6 +204,7 @@ fn dynamic_rejects_binary_entry_with_nested_variant_out_of_order() {
         .to_vec();
     let entry = ChType::Array(Box::new(ChType::Variant(alternatives)));
     crate::native::type_binary::write_binary_type(&mut body, &entry);
+    body.extend_from_slice(&0u64.to_le_bytes());
     body.extend_from_slice(&0u64.to_le_bytes());
     body.push(0);
     body.extend_from_slice(&0u64.to_le_bytes());
@@ -124,18 +214,16 @@ fn dynamic_rejects_binary_entry_with_nested_variant_out_of_order() {
         .raw_bytes(&body)
         .build();
     let options = DecodeOptions::default();
-    let expected = "Dynamic(max_types=2)";
-    let decoded = decode_all_bytes_binary_types(&data, &options);
-    assert!(
-        matches!(&decoded, Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == expected),
-        "{decoded:?}"
-    );
-    let scanned =
-        crate::native::stream_decoder::BlockScanner::new_binary_types(options).scan(&data);
-    assert!(
-        matches!(&scanned, Err(DecodeError::UnsupportedType { type_name, .. }) if type_name == expected),
-        "{scanned:?}"
-    );
+    let decoded = decode_all_bytes_binary_types(&data, &options).unwrap();
+    let dynamic = as_dynamic(decoded.chunks[0].column(0));
+    let DynamicChild::Typed { ch_type, .. } = &dynamic.children[0] else {
+        panic!("expected typed child");
+    };
+    assert_eq!(*ch_type, entry);
+    assert!(matches!(
+        crate::native::stream_decoder::BlockScanner::new_binary_types(options).scan(&data),
+        Ok(crate::native::stream_decoder::BlockBoundary::Complete { consumed, .. }) if consumed == data.len()
+    ));
 }
 
 #[test]

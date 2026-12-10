@@ -186,13 +186,14 @@ pub enum ChType {
     // (`DataTypeMap::isValidKeyType`); the value type is unrestricted. The map
     // itself is never inside `Nullable` or `LowCardinality`.
     Map(Box<ChType>, Box<ChType>),
-    // `Variant(T1, ...)`: ordinary Variant alternatives are stored in the
-    // server's canonical order, lexicographically by each type's full canonical
-    // name. Geometry is the deliberate exception: its custom type uses the fixed
-    // discriminator order in [`GEOMETRY_ALTERNATIVES`]. The Native body carries
+    // `Variant(T1, ...)`: alternatives parsed from Native use the server's
+    // header order. Declaration parsing sorts by full rendered name. Encoding
+    // uses the supplied order without reordering or checking it. The caller
+    // must match the target server's header order.
+    // Geometry uses the fixed order in [`GEOMETRY_ALTERNATIVES`]. The Native body carries
     // one UInt8 global discriminator per row (`0..=254`), with 255 reserved for
     // Variant's intrinsic NULL, followed by one dense body per alternative. A
-    // Variant therefore must contain 1..=255 distinct, normalized alternatives.
+    // Variant therefore must contain 1..=255 distinct alternatives.
     // Direct Nothing alternatives are dropped by the server;
     // direct Nullable, LowCardinality(Nullable), Variant, and Dynamic alternatives
     // are forbidden. Variant itself cannot sit in Nullable or LowCardinality,

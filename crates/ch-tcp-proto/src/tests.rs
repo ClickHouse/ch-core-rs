@@ -1501,6 +1501,68 @@ fn inserting_engine() -> Connection {
     engine
 }
 
+#[test]
+fn variant_wire_order_survives_insert_schema_upload_and_query_results() {
+    use ch_core_rs::native::decode::{decode_all_bytes, native_header_columns, parse_wire_type};
+    use ch_core_rs::native::encode::{encode_block, EncodeOptions};
+
+    for name in [
+        "Variant(Tuple(a UInt8), Tuple(values UInt8))",
+        "Variant(Tuple(`values` UInt8), Tuple(a UInt8))",
+    ] {
+        let block = |rows: u8| {
+            let mut bytes = framed_int64_block(&[]);
+            bytes.truncate(8);
+            bytes.extend_from_slice(&[1, rows]);
+            put_string(&mut bytes, "v");
+            put_string(&mut bytes, name);
+            bytes.push(0);
+            if rows != 0 {
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+                bytes.extend_from_slice(&[1, 0, 13, 79]);
+            }
+            bytes
+        };
+        let schema = block(0);
+        let input = block(2);
+
+        let mut engine = ready_engine();
+        engine
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        let _ = engine.take_output();
+        engine.feed(&data_packet(&schema)).unwrap();
+        assert_eq!(events(&mut engine), [Event::InsertSchema(schema.clone())]);
+
+        let mut decode_options = DecodeOptions::default();
+        decode_options.protocol_revision = ENGINE_REVISION;
+        let raw = native_header_columns(&schema, &decode_options).unwrap();
+        let decoded = decode_all_bytes(&input, &decode_options).unwrap();
+        let mut batch = decoded.chunks[0].as_ref().clone();
+        batch.schema.fields[0].ch_type = parse_wire_type(&raw[0].1).unwrap();
+        let mut encode_options = EncodeOptions::default();
+        encode_options.protocol_revision = ENGINE_REVISION;
+        let upload = encode_block(&batch, &encode_options).unwrap();
+        engine.insert_data(&upload).unwrap();
+        let output = engine.take_output();
+        assert_eq!(&output[..2], &[CLIENT_PACKET_DATA as u8, 0]);
+        assert_eq!(&output[2..], upload);
+
+        let mut engine = ready_engine();
+        engine.query(Query::new("SELECT v FROM items")).unwrap();
+        for (packet, event) in [
+            (SERVER_PACKET_DATA, Event::Data(input.clone())),
+            (SERVER_PACKET_TOTALS, Event::Totals(input.clone())),
+            (SERVER_PACKET_EXTREMES, Event::Extremes(input.clone())),
+        ] {
+            let mut bytes = data_packet(&input);
+            bytes[0] = packet as u8;
+            engine.feed(&bytes).unwrap();
+            assert_eq!(events(&mut engine), [event]);
+        }
+    }
+}
+
 fn compressed_inserting_engine() -> Connection {
     let mut engine = ready_engine().with_compression(true);
     engine
@@ -4013,4 +4075,232 @@ fn extend_bounded_never_reserves_past_the_limit() {
         assert!(buffer.capacity() <= 1000);
     }
     assert_eq!(buffer.len(), 1000);
+}
+
+fn zero_row_block(columns: &[(&str, &str)]) -> Vec<u8> {
+    let mut bytes = framed_int64_block(&[]);
+    bytes.truncate(8);
+    bytes.extend_from_slice(&[columns.len() as u8, 0]);
+    for (name, type_name) in columns {
+        put_string(&mut bytes, name);
+        put_string(&mut bytes, type_name);
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// Two rows: `s String` then `v` with a Variant whose first member is UInt64
+/// and second is String. Row 1 is UInt64 13, row 2 is String "user_1".
+fn two_row_variant_block(variant: &str) -> Vec<u8> {
+    let mut bytes = framed_int64_block(&[]);
+    bytes.truncate(8);
+    bytes.extend_from_slice(&[2, 2]);
+    put_string(&mut bytes, "s");
+    put_string(&mut bytes, "String");
+    bytes.push(0);
+    put_string(&mut bytes, "user_1");
+    put_string(&mut bytes, "user_2");
+    put_string(&mut bytes, "v");
+    put_string(&mut bytes, variant);
+    bytes.push(0);
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&[0, 1]);
+    bytes.extend_from_slice(&13u64.to_le_bytes());
+    put_string(&mut bytes, "user_1");
+    bytes
+}
+
+fn inserting_engine_with_schema(schema: &[u8], compression: bool) -> Connection {
+    let mut engine = ready_engine().with_compression(compression);
+    engine
+        .insert(Query::new("INSERT INTO items VALUES"))
+        .unwrap();
+    let _ = engine.take_output();
+    if compression {
+        engine
+            .feed(&compressed_packet(SERVER_PACKET_DATA, &[schema]))
+            .unwrap();
+    } else {
+        engine.feed(&data_packet(schema)).unwrap();
+    }
+    assert_eq!(events(&mut engine), [Event::InsertSchema(schema.to_vec())]);
+    engine
+}
+
+fn assert_variant_order_mismatch(
+    engine: &mut Connection,
+    block: &[u8],
+    column: &str,
+    block_type: &str,
+    schema_type: &str,
+) {
+    assert_eq!(
+        engine.insert_data(block),
+        Err(ProtocolError::InvalidInsertBlock(
+            InsertBlockError::VariantOrderMismatch {
+                column: column.into(),
+                block_type: block_type.into(),
+                schema_type: schema_type.into(),
+            }
+        ))
+    );
+    assert!(engine.take_output().is_empty());
+}
+
+#[test]
+fn insert_rejects_variant_reordered_against_insert_schema() {
+    for (block_type, schema_type) in [
+        (
+            "Array(Variant(UInt64, String))",
+            "Array(Variant(String, UInt64))",
+        ),
+        (
+            "Array(Variant(Tuple(a UInt8), Tuple(values UInt8)))",
+            "Array(Variant(Tuple(`values` UInt8), Tuple(a UInt8)))",
+        ),
+        (
+            "Map(String, Nullable(Tuple(x Variant(UInt64, String))))",
+            "Map(String, Nullable(Tuple(x Variant(String, UInt64))))",
+        ),
+        (
+            "Variant(Array(Variant(UInt64, String)), String)",
+            "Variant(Array(Variant(String, UInt64)), String)",
+        ),
+        (
+            "JSON(a Variant(UInt64, String))",
+            "JSON(a Variant(String, UInt64))",
+        ),
+        (
+            "Variant(JSON(a Variant(UInt64, String)), String)",
+            "Variant(String, JSON(a Variant(String, UInt64)))",
+        ),
+    ] {
+        let schema = zero_row_block(&[("id", "UInt8"), ("v", schema_type), ("d", "Dynamic")]);
+        let mut engine = inserting_engine_with_schema(&schema, false);
+        let block = zero_row_block(&[("id", "UInt8"), ("v", block_type), ("d", "String")]);
+        assert_variant_order_mismatch(&mut engine, &block, "v", block_type, schema_type);
+    }
+
+    let schema = zero_row_block(&[("s", "String"), ("v", "Variant(String, UInt64)")]);
+    for compression in [false, true] {
+        let mut engine = inserting_engine_with_schema(&schema, compression);
+        let block = two_row_variant_block("Variant(UInt64, String)");
+        assert_variant_order_mismatch(
+            &mut engine,
+            &block,
+            "v",
+            "Variant(UInt64, String)",
+            "Variant(String, UInt64)",
+        );
+    }
+}
+
+#[test]
+fn insert_accepts_variant_in_insert_schema_order_and_other_differences() {
+    let schema = zero_row_block(&[
+        ("id", "UInt8"),
+        ("v", "Array(Variant(String, UInt64))"),
+        ("t", "Variant(Tuple(a UInt8), Tuple(values UInt8))"),
+        ("d", "Dynamic"),
+    ]);
+    for (v_type, t_type) in [
+        (
+            "Array(Variant(String, UInt64))",
+            "Variant(Tuple(a UInt8), Tuple(values UInt8))",
+        ),
+        (
+            "Array(Variant(Int8, String))",
+            "Variant(Tuple(a UInt8), Tuple(`values` UInt8))",
+        ),
+        ("Array(String)", "String"),
+    ] {
+        let mut engine = inserting_engine_with_schema(&schema, false);
+        let block = zero_row_block(&[
+            ("id", "UInt8"),
+            ("v", v_type),
+            ("t", t_type),
+            ("d", "String"),
+        ]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+
+    let schema = zero_row_block(&[("v", "Variant(JSON(a Variant(UInt64, String)), String)")]);
+    for v_type in [
+        "Variant(String, JSON(max_dynamic_paths=10, a Variant(String, UInt64)))",
+        "Variant(String, JSON(a Variant(String, UInt64), SKIP b))",
+    ] {
+        let mut engine = inserting_engine_with_schema(&schema, false);
+        let block = zero_row_block(&[("v", v_type)]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+
+    let schema = zero_row_block(&[("s", "String"), ("v", "Variant(UInt64, String)")]);
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    let block = two_row_variant_block("Variant(UInt64, String)");
+    engine.insert_data(&block).unwrap();
+    assert_eq!(&engine.take_output()[2..], block);
+}
+
+#[test]
+fn insert_pairs_variant_columns_with_insert_schema_by_name() {
+    let schema = zero_row_block(&[
+        ("id", "UInt8"),
+        ("a", "Variant(String, UInt64)"),
+        ("b", "Variant(UInt64, String)"),
+    ]);
+
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    let block = zero_row_block(&[
+        ("id", "UInt8"),
+        ("b", "Variant(UInt64, String)"),
+        ("a", "Variant(String, UInt64)"),
+    ]);
+    engine.insert_data(&block).unwrap();
+    assert_eq!(&engine.take_output()[2..], block);
+
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    let block = zero_row_block(&[("a", "Variant(UInt64, String)")]);
+    assert_variant_order_mismatch(
+        &mut engine,
+        &block,
+        "a",
+        "Variant(UInt64, String)",
+        "Variant(String, UInt64)",
+    );
+}
+
+#[test]
+fn insert_checks_variant_order_only_after_its_own_insert_schema() {
+    let schema = zero_row_block(&[("v", "Variant(String, UInt64)")]);
+    let block = zero_row_block(&[("v", "Variant(UInt64, String)")]);
+
+    let mut engine = ready_engine();
+    engine
+        .insert(Query::new("INSERT INTO items VALUES"))
+        .unwrap();
+    let _ = engine.take_output();
+    engine.insert_data(&block).unwrap();
+    assert_eq!(&engine.take_output()[2..], block);
+    engine.feed(&data_packet(&schema)).unwrap();
+    assert_eq!(events(&mut engine), [Event::InsertSchema(schema.clone())]);
+    assert_variant_order_mismatch(
+        &mut engine,
+        &block,
+        "v",
+        "Variant(UInt64, String)",
+        "Variant(String, UInt64)",
+    );
+    engine.finish_insert().unwrap();
+    let _ = engine.take_output();
+    engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+    assert_eq!(events(&mut engine), [Event::EndOfStream]);
+
+    engine
+        .insert(Query::new("INSERT INTO items VALUES"))
+        .unwrap();
+    let _ = engine.take_output();
+    engine.insert_data(&block).unwrap();
+    assert_eq!(&engine.take_output()[2..], block);
 }

@@ -13,9 +13,7 @@ pub(crate) use scan::BinaryTypeScanner;
 
 use crate::native::aggregate_function::aggregate_state_codec;
 use crate::native::protocol::MAX_TYPE_DEPTH;
-use crate::native::type_parser::{
-    normalize_variant_alternatives, parse_ch_type, resolves_to_nothing,
-};
+use crate::native::type_parser::{parse_ch_type, parse_wire_type, resolves_to_nothing};
 use crate::native::varint::{write_varint, ByteReader};
 use crate::schema::{
     ChType, IntervalKind, QBitElementType, JSON_MAX_DYNAMIC_PATHS, JSON_MAX_DYNAMIC_TYPES,
@@ -67,7 +65,7 @@ pub(crate) fn read_binary_type(reader: &mut ByteReader) -> Result<ChType, Binary
 /// decoder can reach an impossible arm.
 pub(crate) fn check_type_construction(ch_type: &ChType) -> Result<(), BinaryTypeError> {
     let canonical = ch_type.to_string();
-    match parse_ch_type(&canonical) {
+    match parse_wire_type(&canonical) {
         Some(parsed) if parsed == *ch_type => Ok(()),
         _ => Err(BinaryTypeError::Invalid(format!(
             "type {canonical} violates ClickHouse type-construction rules"
@@ -172,19 +170,17 @@ fn read_binary_type_inner(
         0x29 => ChType::Ipv6,
         0x2a => {
             let count = read_count(reader, "Variant alternatives")?;
+            if count > u8::MAX as usize {
+                return Err(BinaryTypeError::Invalid(
+                    "Variant has more than 255 alternatives".into(),
+                ));
+            }
             ensure_type_budget(count, *complexity, "Variant alternatives")?;
             let mut alternatives = Vec::with_capacity(reader.capacity_for(count, 1));
             for _ in 0..count {
                 alternatives.push(read_binary_type_inner(reader, depth + 1, complexity)?);
             }
             alternatives.retain(|ty| !resolves_to_nothing(ty));
-            let normalized = normalize_variant_alternatives(&alternatives)
-                .ok_or_else(|| BinaryTypeError::Invalid("invalid Variant alternatives".into()))?;
-            if normalized.into_iter().ne(&alternatives) {
-                return Err(BinaryTypeError::Unsupported(
-                    ChType::Variant(alternatives).to_string(),
-                ));
-            }
             ChType::Variant(alternatives)
         }
         0x2b => {
@@ -204,7 +200,7 @@ fn read_binary_type_inner(
             // `read_binary_type` still renders and reparses the complete
             // constructed type afterward, applying this crate's aggregate
             // MAX_TYPE_DEPTH safety cap before any body traversal.
-            parse_ch_type(&name).ok_or(BinaryTypeError::Unsupported(name))?
+            parse_wire_type(&name).ok_or(BinaryTypeError::Unsupported(name))?
         }
         0x2d => ChType::Bool,
         0x2e => read_simple_aggregate_function(reader, depth, complexity)?,
@@ -404,7 +400,7 @@ fn read_nested(
 /// The server iterates an `unordered_map`/`set` here, so paths arrive in
 /// arbitrary order. This canonicalizes into the sorted [`ChType::Json`] form
 /// (duplicate typed paths collapse, last wins; duplicate skip entries collapse)
-/// so the outer round-trip through `parse_ch_type` accepts it, matching how the
+/// so the outer round-trip through `parse_wire_type` accepts it, matching how the
 /// server accepts any order on its own read side.
 fn read_json(
     reader: &mut ByteReader,
@@ -847,23 +843,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn variant_rejects_binary_alternatives_out_of_canonical_order() {
+    fn variant_preserves_binary_alternative_order() {
         let alternatives =
             ["a", "values"].map(|name| ChType::Tuple(vec![(Some(name.into()), ChType::UInt8)]));
         let mut bytes = vec![0x2a, 2];
         for ty in &alternatives {
             write_binary_type(&mut bytes, ty);
         }
-        assert!(matches!(
-            read_binary_type(&mut ByteReader::new(&bytes)),
-            Err(BinaryTypeError::Unsupported(_))
-        ));
-        assert!(matches!(
-            crate::native::binary_value::read_binary_type_prefix(&bytes),
-            Err(crate::native::binary_value::BinaryValueError::Unsupported(
-                _
-            ))
-        ));
+        let expected = ChType::Variant(alternatives.to_vec());
+        assert_eq!(
+            read_binary_type(&mut ByteReader::new(&bytes)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            crate::native::binary_value::read_binary_type_prefix(&bytes).unwrap(),
+            (expected, bytes.len())
+        );
 
         let mut bytes = vec![0x2a, 3];
         write_binary_type(&mut bytes, &ChType::Nothing);

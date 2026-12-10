@@ -4,7 +4,7 @@
 //! No wire I/O lives here: the parser takes a `&str` and returns an
 //! `Option<ChType>`, so it is self-contained.
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use crate::native::aggregate_function::aggregate_state_codec;
@@ -21,14 +21,15 @@ use crate::schema::{
 
 /// Parse a ClickHouse type name string into a [`crate::schema::ChType`].
 ///
-/// Accepts the canonical spellings the server writes in Native block headers,
+/// Parses a type declaration and sorts Variant alternatives by their rendered
+/// names. Use [`parse_wire_type`] for a type printed by the server.
+///
+/// Accepts canonical ClickHouse type names,
 /// including the `Nullable`, `LowCardinality`, `Array`, `Tuple`, `Map`,
 /// `Variant`, and `Dynamic`
 /// container forms. Returns `None` for an unsupported or malformed name. The
 /// input is treated as untrusted wire data: parsing is depth-bounded (see
-/// `MAX_TYPE_DEPTH`) and never panics. Also used by the encoder to confirm a
-/// rendered type string round-trips, and by bindings that map type names to
-/// columns without decoding a block.
+/// `MAX_TYPE_DEPTH`) and never panics.
 ///
 /// Whitespace between tokens is insignificant, as it is for the server, so the
 /// multi-line form that `DESCRIBE TABLE` and `system.columns` print by default
@@ -44,8 +45,14 @@ pub fn parse_ch_type(type_name: &str) -> Option<ChType> {
     )
 }
 
-/// Parse a Native header while checking Variant discriminator order.
-pub(crate) fn parse_native_type(type_name: &str) -> Option<ChType> {
+/// Parse a server-printed type name in wire order.
+///
+/// Normalizes whitespace and returns `None` for unsupported or malformed names.
+/// Variant discriminators index alternatives in the supplied order. The parser
+/// allows at most 255 parts, drops alternatives that resolve to `Nothing`, and
+/// rejects duplicates by rendered name. Rendering the result preserves
+/// alternative order and uses core's identifier quoting.
+pub fn parse_wire_type(type_name: &str) -> Option<ChType> {
     parse_ch_type_depth(
         &normalize_type_whitespace(type_name),
         0,
@@ -212,36 +219,36 @@ fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -
     // Variant(T1, ...). The server canonicalizes alternatives by their full
     // type name through a std::map, drops Nothing, and collapses duplicates
     // before assigning global UInt8 discriminators. Normalize to Display order
-    // and check for ordering changes in wire headers and legacy declarations.
-    // The normalized list must contain 1..=255 alternatives because 255 is
+    // in a declaration. Wire headers already supply discriminator order.
+    // The resulting list must contain 1..=255 alternatives because 255 is
     // the reserved NULL discriminator. Direct Nullable, LowCardinality(Nullable), and Variant
-    // alternatives are rejected by `normalize_variant_alternatives`; nested
+    // alternatives are rejected by the Variant parser; nested
     // occurrences inside Array/Tuple/Map remain legal.
     if let Some(inner) = type_name.strip_prefix("Variant(") {
         if let Some(inner) = inner.strip_suffix(')') {
             let parts = split_top_level_commas(inner.trim_matches(' '))?;
-            // Reject an over-long list before parsing any part. A canonical
-            // server header spells its alternatives from the already-deduped,
-            // Nothing-dropped `DataTypeVariant` map, so `getName()` never emits
-            // more than 255 (u8::MAX, the reserved NULL discriminator) top-level
-            // parts. Rejecting a longer list up front is faithful and bounds a
-            // hostile header like `Variant(Int8,Int8,...)`: without this gate a
-            // caller could force a `&str` slice plus a ~48-byte `ChType` per raw
-            // part (~30x amplification of the attacker's bytes) before the same
-            // 255 cap in `normalize_variant_alternatives` collapses the
-            // duplicates, consistent with the crate's hostile-header discipline.
-            // Tuple is deliberately not capped this way: its element count is
-            // unbounded server-side.
+            // The server prints at most 255 alternatives. Check the raw count
+            // before allocating a ChType per alternative.
             if parts.len() > u8::MAX as usize {
                 return None;
             }
+            if matches!(mode, TypeParseMode::Wire) {
+                let mut alternatives = Vec::with_capacity(parts.len());
+                let mut names = std::collections::HashSet::with_capacity(parts.len());
+                for part in parts {
+                    let ty = parse_ch_type_depth(part.trim_matches(' '), depth + 1, mode)?;
+                    if resolves_to_nothing(&ty) {
+                        continue;
+                    }
+                    if !is_valid_variant_alternative(&ty) || !names.insert(ty.to_string()) {
+                        return None;
+                    }
+                    alternatives.push(ty);
+                }
+                return (!alternatives.is_empty()).then_some(ChType::Variant(alternatives));
+            }
             let legacy_keyword = Cell::new(false);
-            let wire = matches!(mode, TypeParseMode::Wire);
-            let alternative_mode = if wire {
-                TypeParseMode::Wire
-            } else {
-                TypeParseMode::Logical(Some(&legacy_keyword))
-            };
+            let alternative_mode = TypeParseMode::Logical(Some(&legacy_keyword));
             let mut alternatives = Vec::with_capacity(parts.len());
             for part in parts {
                 let name = part.trim_matches(' ');
@@ -253,12 +260,11 @@ fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -
             if let TypeParseMode::Logical(Some(outer)) = mode {
                 outer.set(outer.get() || legacy_keyword.get());
             }
-            let check_order = wire || legacy_keyword.get();
+            let check_order = legacy_keyword.get();
             return normalize_named_variant_alternatives(
                 alternatives
                     .into_iter()
                     .map(|(name, ty)| (check_order.then_some(name), ty)),
-                wire,
             )
             .map(ChType::Variant);
         }
@@ -751,6 +757,14 @@ fn can_be_inside_nullable(inner: &ChType) -> bool {
 /// `null`, or duplicate names, so such a header is unsupported wherever it
 /// appears. Unnamed tuples remain valid.
 pub(crate) fn unsupported_header_type_name(ch_type: &ChType) -> Option<String> {
+    unsupported_type_name::<false>(ch_type)
+}
+
+pub(crate) fn unsupported_encode_header_type_name(ch_type: &ChType) -> Option<String> {
+    unsupported_type_name::<true>(ch_type)
+}
+
+fn unsupported_type_name<const ENCODE: bool>(ch_type: &ChType) -> Option<String> {
     // Geometry is one fixed, server-defined Variant with no user-supplied
     // alternatives. Its parser and depth gate already establish the complete
     // shape, so avoid normalizing seven known-canonical alternatives into a
@@ -759,7 +773,7 @@ pub(crate) fn unsupported_header_type_name(ch_type: &ChType) -> Option<String> {
         return None;
     }
     if let Some(under) = ch_type.physical_delegate_ref() {
-        return unsupported_header_type_name(under.as_ref());
+        return unsupported_type_name::<ENCODE>(under.as_ref());
     }
 
     match ch_type {
@@ -772,38 +786,47 @@ pub(crate) fn unsupported_header_type_name(ch_type: &ChType) -> Option<String> {
         // only for nested semantic restrictions so existing encode error
         // classification for a caller-built illegal outer wrapper stays with
         // the type-string round-trip check.
-        ChType::Nullable(inner) => unsupported_header_type_name(inner),
-        ChType::Array(inner) => unsupported_header_type_name(inner),
+        ChType::Nullable(inner) | ChType::Array(inner) => unsupported_type_name::<ENCODE>(inner),
         ChType::Tuple(elements) => {
             if !is_valid_tuple_element_names(elements) {
                 Some(ch_type.to_string())
             } else {
                 elements
                     .iter()
-                    .find_map(|(_, element_type)| unsupported_header_type_name(element_type))
+                    .find_map(|(_, element_type)| unsupported_type_name::<ENCODE>(element_type))
             }
         }
         ChType::Map(key, value) => {
             if !is_valid_map_key_type(key) {
                 Some(ch_type.to_string())
             } else {
-                unsupported_header_type_name(key).or_else(|| unsupported_header_type_name(value))
+                unsupported_type_name::<ENCODE>(key)
+                    .or_else(|| unsupported_type_name::<ENCODE>(value))
             }
         }
         ChType::Variant(alternatives) => {
-            if !normalize_variant_alternatives(alternatives)
-                .is_some_and(|normalized| normalized.into_iter().eq(alternatives))
+            if !(1..=u8::MAX as usize).contains(&alternatives.len())
+                || alternatives
+                    .iter()
+                    .any(|ty| resolves_to_nothing(ty) || !is_valid_variant_alternative(ty))
             {
-                Some(ch_type.to_string())
-            } else {
-                alternatives.iter().find_map(unsupported_header_type_name)
+                return Some(ch_type.to_string());
             }
+            if ENCODE {
+                let mut names = std::collections::HashSet::with_capacity(alternatives.len());
+                if alternatives.iter().any(|ty| !names.insert(ty.to_string())) {
+                    return Some(ch_type.to_string());
+                }
+            }
+            alternatives
+                .iter()
+                .find_map(unsupported_type_name::<ENCODE>)
         }
         ChType::AggregateFunction { arguments, .. } => {
             if aggregate_state_codec(ch_type).is_none() {
                 Some(ch_type.to_string())
             } else {
-                arguments.iter().find_map(unsupported_header_type_name)
+                arguments.iter().find_map(unsupported_type_name::<ENCODE>)
             }
         }
         // A `JSON` header is unsupported if a parameter is past the server's
@@ -824,35 +847,17 @@ pub(crate) fn unsupported_header_type_name(ch_type: &ChType) -> Option<String> {
             } else {
                 typed_paths
                     .iter()
-                    .find_map(|(_, ty)| unsupported_header_type_name(ty))
+                    .find_map(|(_, ty)| unsupported_type_name::<ENCODE>(ty))
             }
         }
         _ => None,
     }
 }
 
-/// Normalize Variant alternatives exactly as `DataTypeVariant` does before it
-/// assigns global discriminators.
-///
-/// This applies to ordinary `Variant(...)` construction. `Geometry` uses the
-/// server's `FixedDiscriminatorOrder` constructor and the explicit
-/// [`crate::schema::GEOMETRY_ALTERNATIVES`] table instead of this name-sorted
-/// normalization.
-///
-/// Full canonical type names are the sort/dedup keys. Direct `Nothing` is
-/// discarded; direct `Nullable`, `LowCardinality(Nullable)`, and `Variant` are
-/// invalid. The remaining canonical list must have 1..=255 entries. This is
-/// shared by the decoder parser and encode's semantic type validation so a
-/// caller-built noncanonical `ChType::Variant` cannot put child bodies under a
-/// discriminator order different from the server's.
-pub(crate) fn normalize_variant_alternatives(alternatives: &[ChType]) -> Option<Vec<&ChType>> {
-    normalize_named_variant_alternatives(alternatives.iter().map(|ty| (None, ty)), false)
-}
-
-fn normalize_named_variant_alternatives<'a, T: Borrow<ChType>>(
-    alternatives: impl IntoIterator<Item = (Option<&'a str>, T)>,
-    reject_duplicates: bool,
-) -> Option<Vec<T>> {
+/// Sort and deduplicate a Variant declaration by full canonical type names.
+fn normalize_named_variant_alternatives<'a>(
+    alternatives: impl IntoIterator<Item = (Option<&'a str>, ChType)>,
+) -> Option<Vec<ChType>> {
     let mut canonical = std::collections::BTreeMap::new();
     let mut check_order = false;
     for (wire_name, alternative) in alternatives {
@@ -868,19 +873,18 @@ fn normalize_named_variant_alternatives<'a, T: Borrow<ChType>>(
         // (`alternative.to_string()`) because the server's map key is
         // `getName()`, which keeps the decoration; only this drop test resolves
         // the delegate.
-        let ty = alternative.borrow();
-        if resolves_to_nothing(ty) {
+        if resolves_to_nothing(&alternative) {
             continue;
         }
-        if !is_valid_variant_alternative(ty) {
+        if !is_valid_variant_alternative(&alternative) {
             return None;
         }
-        let canonical_name = ty.to_string();
+        let canonical_name = alternative.to_string();
         check_order |= wire_name.is_some_and(|name| name != canonical_name);
         if let Some((previous_wire_name, _)) =
             canonical.insert(canonical_name, (wire_name, alternative))
         {
-            if reject_duplicates || previous_wire_name != wire_name {
+            if previous_wire_name != wire_name {
                 return None;
             }
         }

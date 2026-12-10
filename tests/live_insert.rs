@@ -34,7 +34,7 @@ use ch_core_rs::column::{
     PrimitiveColumn, QBitColumn, StructuredJson, TupleColumn, Utf8Column, VariantColumn,
 };
 use ch_core_rs::native::decode::{
-    decode_all_bytes, decode_all_bytes_binary_types, parse_ch_type, DecodeOptions,
+    decode_all_bytes, decode_all_bytes_binary_types, parse_ch_type, parse_wire_type, DecodeOptions,
 };
 use ch_core_rs::native::encode::{encode_block, encode_block_binary_types, EncodeOptions};
 use ch_core_rs::schema::{ChType, Field, GeoKind, IntervalKind, QBitElementType, Schema};
@@ -1654,6 +1654,77 @@ fn tuple_keyword_fields_roundtrip_through_server() {
     assert_eq!(decoded.schema, sent.schema);
     assert_eq!(column_repr(&decoded, 0), column_repr(&sent, 0));
     assert_eq!(column_repr(&decoded, 1), column_repr(&sent, 1));
+}
+
+#[test]
+#[ignore = "requires a live ClickHouse server; run on 26.3 and 26.8"]
+fn variant_keyword_member_order_roundtrips_through_server() {
+    let server = Server::from_env();
+    let table = "ch_core_rs_variant_keyword_order_test";
+    let name = "Variant(Tuple(a UInt8), Tuple(`values` String))";
+    server.ddl(&format!("DROP TABLE IF EXISTS {table}"));
+    server.ddl(&format!(
+        "CREATE TABLE {table} (id UInt8, v {name}) ENGINE = Memory"
+    ));
+    server.ddl(&format!(
+        "INSERT INTO {table} \
+         SELECT 1, CAST(CAST(tuple(toUInt8(13)), 'Tuple(a UInt8)'), '{name}') \
+         UNION ALL \
+         SELECT 2, CAST(CAST(tuple('user_1'), 'Tuple(`values` String)'), '{name}')"
+    ));
+    let select =
+        format!("SELECT id, v, toString(variantType(v)) FROM {table} ORDER BY id FORMAT Native");
+    let native = server.select(&select);
+    let decoded = decode_all_bytes(&native, &DecodeOptions::default());
+    server.ddl(&format!("TRUNCATE TABLE {table}"));
+    if let Ok(decoded) = &decoded {
+        for batch in &decoded.chunks {
+            let upload = ColBatch::new(
+                Schema::new(batch.schema.fields[..2].to_vec()),
+                batch.columns[..2].to_vec(),
+                batch.num_rows,
+            );
+            server.insert_native_into(
+                table,
+                &encode_block(&upload, &EncodeOptions::default()).unwrap(),
+            );
+        }
+    }
+    let reread = server.select(&select);
+    server.ddl(&format!("DROP TABLE {table}"));
+    for result in [
+        decoded.unwrap(),
+        decode_all_bytes(&reread, &DecodeOptions::default()).unwrap(),
+    ] {
+        let ChType::Variant(types) = &result.schema.fields[1].ch_type else {
+            panic!("expected a Variant");
+        };
+        let mut seen = [false; 2];
+        for batch in &result.chunks {
+            let (Column::UInt8(ids), Column::Variant(variant), Column::Utf8(server_types)) =
+                (batch.column(0), batch.column(1), batch.column(2))
+            else {
+                panic!("expected id, Variant, and variantType columns");
+            };
+            for (row, &id) in ids.values.iter().enumerate() {
+                let (child, offset) = variant.value_position(row).unwrap();
+                let server_type = std::str::from_utf8(server_types.value(row)).unwrap();
+                assert_eq!(parse_wire_type(server_type).unwrap(), types[child as usize]);
+                let Column::Tuple(tuple) = &variant.variants[child as usize] else {
+                    panic!("expected a Tuple alternative");
+                };
+                match (&tuple.fields[0], id) {
+                    (Column::UInt8(values), 1) => assert_eq!(values.values[offset as usize], 13),
+                    (Column::Utf8(values), 2) => {
+                        assert_eq!(values.value(offset as usize), b"user_1")
+                    }
+                    _ => panic!("unexpected row {id}"),
+                }
+                seen[usize::from(id - 1)] = true;
+            }
+        }
+        assert_eq!(seen, [true, true]);
+    }
 }
 
 #[test]

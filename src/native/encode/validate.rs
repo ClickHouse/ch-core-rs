@@ -15,8 +15,8 @@ use crate::native::aggregate_function::{
 use crate::native::protocol::MAX_TYPE_DEPTH;
 use crate::native::type_parser::{
     decimal_bits_from_precision, is_simple_aggregate_func_spelling, is_valid_variant_alternative,
-    low_cardinality_dict_value_type, parse_ch_type, resolves_to_nothing,
-    unsupported_header_type_name,
+    low_cardinality_dict_value_type, parse_wire_type, resolves_to_nothing,
+    unsupported_encode_header_type_name,
 };
 use crate::schema::{ChType, Field, QBitElementType, GEOMETRY_EXPANSION_DEPTH};
 
@@ -157,7 +157,7 @@ fn validate_column_once<'a>(
     // signature. Apply the same recursive semantic shape validation as decode
     // before accepting a caller-built header. This also keeps the ordinary
     // nested LowCardinality and Map constraints centralized.
-    if unsupported_header_type_name(&field.ch_type).is_some() {
+    if unsupported_encode_header_type_name(&field.ch_type).is_some() {
         return Err(EncodeError::UnsupportedType {
             column: field.name.clone(),
             ch_type: field.ch_type.clone(),
@@ -216,7 +216,7 @@ fn validate_column_once<'a>(
     // This validates the type inside a `Nullable` wrapper too, since
     // `Display`/`parse` are total on the wrapper.
     let rendered = field.ch_type.to_string();
-    if parse_ch_type(&rendered).as_ref() != Some(&field.ch_type) {
+    if parse_wire_type(&rendered).as_ref() != Some(&field.ch_type) {
         return Err(EncodeError::InconsistentBatch {
             detail: format!(
                 "column {:?} type {rendered} does not round-trip through the type parser; the server would reject this header",
@@ -422,7 +422,7 @@ fn validate_column_once<'a>(
     }
 
     if let (ChType::AggregateFunction { .. }, Column::AggregateState(c)) = (value_type, column) {
-        // The blanket `unsupported_header_type_name` check at the top of this
+        // The blanket `unsupported_encode_header_type_name` check at the top of this
         // function owns codec legality, so a registered codec is guaranteed
         // here. Resolve it once and hand it to the per-row state validation.
         if let Some(codec) = aggregate_state_codec(value_type) {
@@ -903,7 +903,7 @@ fn validate_low_cardinality<'a>(
     let (nullable, dict_value_type) = low_cardinality_dict_value_type(inner);
 
     // LowCardinality inner legality (canBeInsideLowCardinality) is owned by the
-    // blanket `unsupported_header_type_name` check in `validate_column`; only the
+    // blanket `unsupported_encode_header_type_name` check in `validate_column`; only the
     // encoder-coverage guard (does a body writer for this inner exist yet)
     // remains here.
     if !is_encodable(dict_value_type) {
@@ -1061,7 +1061,7 @@ fn validate_array<'a>(
 ///
 /// Tuple element-name legality (no mixed named/unnamed, empty, reserved
 /// lowercase `null`, or duplicate names, per `DataTypeTuple::checkTupleNames`)
-/// is owned by the blanket `unsupported_header_type_name` check in
+/// is owned by the blanket `unsupported_encode_header_type_name` check in
 /// [`validate_column`], which reports it as `UnsupportedType`; only buffer shape
 /// is checked here.
 fn validate_tuple<'a>(
@@ -1110,7 +1110,7 @@ fn validate_tuple<'a>(
 /// monotonically non-decreasing, final offset equal to the flattened entries
 /// length. Map key legality (the server's `DataTypeMap::isValidKeyType`: no
 /// `Nullable` or `LowCardinality(Nullable(...))` key) is owned by the blanket
-/// `unsupported_header_type_name` check in [`validate_column`], which reports it
+/// `unsupported_encode_header_type_name` check in [`validate_column`], which reports it
 /// as `UnsupportedType` since the type itself cannot exist on the server. The
 /// entries buffer must be a two-field `Tuple` column (keys then values) whose
 /// fields are validated recursively as their own columns of
@@ -1128,7 +1128,7 @@ fn validate_map<'a>(
     let reject = |detail: String| Err(EncodeError::InconsistentBatch { detail });
 
     // Map key legality (no `Nullable` or `LowCardinality(Nullable(...))` key) is
-    // owned by the blanket `unsupported_header_type_name` check in
+    // owned by the blanket `unsupported_encode_header_type_name` check in
     // `validate_column`; only buffer shape is checked here.
 
     // The same Arrow list offset invariants as `validate_array`; `MapColumn`'s
@@ -1441,10 +1441,9 @@ fn validate_variant_layout(
 
 /// Validate Dynamic's block-local routing and child columns.
 ///
-/// A V1/V2-shaped column is identified by its single `SharedVariant` child. In
-/// that shape every child must be in ClickHouse's canonical global Variant
-/// order and the number of direct typed children must fit the declared
-/// `max_types`. A FLATTENED column has typed children only and preserves its
+/// A V1/V2 column carries one `SharedVariant` child in the server's
+/// discriminator order. The direct typed count must fit `max_types`.
+/// A FLATTENED column has typed children only and preserves its
 /// transmitted order; it may exceed `max_types` because the server expands
 /// overflow values out of SharedVariant for this representation. A shared-less
 /// column only encodes as FLATTENED when [`EncodeOptions::flattened_dynamic`]
@@ -1539,27 +1538,19 @@ fn validate_dynamic<'a>(
             ));
         }
     }
-    if shared_count == 1 {
-        let mut previous: Option<String> = None;
-        for child in &col.children {
-            let name = match child {
-                DynamicChild::Typed { ch_type, .. } => ch_type.to_string(),
-                DynamicChild::Shared(_) => "SharedVariant".to_string(),
-            };
-            if previous.as_ref().is_some_and(|prior| prior >= &name) {
+    let shared_index = col.shared_child_index();
+    let mut typed_names = std::collections::HashSet::with_capacity(direct_count);
+    for (index, child) in col.children.iter().enumerate() {
+        if let DynamicChild::Typed { ch_type, .. } = child {
+            let name = ch_type.to_string();
+            if shared_index
+                .is_some_and(|shared| (index < shared) != (name.as_str() < "SharedVariant"))
+            {
                 return reject(format!(
-                    "column {:?} direct Dynamic children are not unique and canonically ordered at {name:?}",
+                    "column {:?} direct Dynamic child {name:?} is on the wrong side of SharedVariant",
                     field.name
                 ));
             }
-            previous = Some(name);
-        }
-    }
-
-    let mut typed_names = std::collections::HashSet::with_capacity(direct_count);
-    for child in &col.children {
-        if let DynamicChild::Typed { ch_type, .. } = child {
-            let name = ch_type.to_string();
             if !typed_names.insert(name.clone()) {
                 return reject(format!(
                     "column {:?} Dynamic carries duplicate direct type {name}",
@@ -1851,7 +1842,7 @@ fn column_variant_matches(value_type: &ChType, column: &Column) -> bool {
         return column_variant_matches(under.as_ref(), column);
     }
     if let (ChType::AggregateFunction { .. }, Column::AggregateState(_)) = (value_type, column) {
-        // Codec legality is owned by the blanket `unsupported_header_type_name`
+        // Codec legality is owned by the blanket `unsupported_encode_header_type_name`
         // check in `validate_column`, which runs before this; only the buffer
         // variant remains to match here.
         return true;
@@ -1948,7 +1939,7 @@ fn column_variant_matches(value_type: &ChType, column: &Column) -> bool {
 /// function-specific state boundary before writing any bytes.
 ///
 /// `codec` is resolved once by [`validate_column`] (codec legality is owned by
-/// its blanket `unsupported_header_type_name` check), so this only checks the
+/// its blanket `unsupported_encode_header_type_name` check), so this only checks the
 /// LargeBinary offsets and each row's state.
 fn validate_aggregate_state_column(
     field: &Field,

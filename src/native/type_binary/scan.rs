@@ -267,11 +267,12 @@ impl BinaryTypeScanner {
                         }
                     }
                     0x27 => self.schedule(&[Task::Type(depth + 1), Task::Type(depth + 1)]),
-                    0x2a => self.tasks.push(Self::count(
-                        "Variant alternatives",
-                        Element::Type(depth + 1),
-                        true,
-                    )),
+                    0x2a => self.tasks.push(Task::Count {
+                        what: "Variant alternatives",
+                        element: Element::Type(depth + 1),
+                        type_budget: true,
+                        limit: u8::MAX as usize,
+                    }),
                     0x2f => self.tasks.push(Self::count(
                         "Nested fields",
                         Element::NamedType(depth + 2),
