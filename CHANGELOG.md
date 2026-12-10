@@ -7,6 +7,8 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+## v0.3.6
+
 - Render `JSON(SKIP skip)` with a bare path, matching ClickHouse's Variant
   member names and order. Preserve repeated `SKIP REGEXP` clauses and keep their
   order in wire types.
