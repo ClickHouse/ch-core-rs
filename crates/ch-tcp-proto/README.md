@@ -1,30 +1,28 @@
 # ch-tcp-proto
 
-`ch-tcp-proto` is the sans-I/O ClickHouse TCP native protocol engine for
-`ch-core-rs`. The engine owns packet framing and revision gates. Drivers own
-sockets, TLS, timeouts, cancellation, and connection pooling. The engine
-accepts arbitrary byte chunks, queues protocol events, and queues ordered bytes
-to send.
+`ch-tcp-proto` is a sans-I/O engine for the ClickHouse native TCP protocol,
+built on `ch-core-rs`. It takes byte chunks in, and queues protocol events and
+bytes to send. The engine owns packet framing and revision gates. Drivers own
+sockets, TLS, timeouts, cancellation, and pooling.
 
-The initial scope is deliberately small: handshake, Ping/Pong, SELECT and
-INSERT with optional compression at protocol revision 54460.
-SELECT results emit complete Native block bytes plus typed Progress, ProfileInfo, ProfileEvents, Log, Totals,
-Extremes, Exception, and EndOfStream events. INSERT emits its schema separately
-before accepting client blocks. Cancellation and external tables are not
-implemented yet.
+Scope: handshake, Ping, SELECT, and INSERT, with optional compression, at
+protocol revision 54460. SELECT emits each result block as Native bytes, plus
+typed Progress, ProfileInfo, ProfileEvents, Log, Totals, Extremes, Exception,
+and EndOfStream events. INSERT emits the server's schema before it takes
+client blocks. Cancellation and external tables are not implemented.
 
-Enable compression with `Connection::new(hello)?.with_compression(true)`.
-The engine writes the compression flag into every Query and compresses the
-empty external-data marker with LZ4. Server Data, Totals, and Extremes bodies
-are decompressed before their Native bytes are emitted. Each frame selects its
-own codec: NONE, LZ4, or ZSTD. The engine does not send
-`network_compression_method`; server settings choose the response codec.
-Client-fed INSERT blocks use LZ4 frames with at most 1 MiB of plaintext each.
-Both the external-data marker and the upload terminator are compressed. The
-server schema block is decompressed before `InsertSchema` is emitted. Outbound
-ZSTD is deferred because core only writes LZ4 frames. Response ZSTD remains
-supported. `CompressedInsertUnsupported` is deprecated and retained for source
-compatibility, but is no longer returned.
+Enable compression with `Connection::new(hello)?.with_compression(true)`. The
+engine sets the compression flag on every Query.
+
+- Inbound: Data, Totals, Extremes, and the INSERT schema block are
+  decompressed before they are emitted. Each frame picks its own codec, NONE,
+  LZ4, or ZSTD. The engine does not send `network_compression_method`, so
+  server settings choose the codec.
+- Outbound: the external-data marker, INSERT blocks, and the upload terminator
+  use LZ4 frames with at most 1 MiB of plaintext each. Outbound ZSTD is not
+  supported because core only writes LZ4.
+
+`CompressedInsertUnsupported` is deprecated and never returned.
 
 ## Driver loop
 
@@ -386,31 +384,34 @@ columns, fill omitted columns, drop unknown columns, and coerce mismatched
 types. A zero-row block with columns is valid upload data and does not end the
 upload.
 
-Wait for the schema if it needs validation before completing the upload.
-On a mismatch, close the socket before sending the terminator. Rows that
-the server has already committed can survive the close. Once the terminator
-has been sent early, checking the schema can no longer prevent an INSERT
-with mismatched columns. `finish_insert()` queues the empty Data marker and
-ends the upload. In `Inserting` it enters `FinishingInsert` immediately.
-Flush the marker, then keep feeding and draining through
-`Event::EndOfStream`. Log and ProfileEvents may arrive during the exchange.
-Some server versions also send Progress after the upload terminator. An
-Exception at any phase is an `Event::Exception`; stop uploading and report it.
-INSERT Exceptions discard queued upload bytes. After `insert_data` succeeds
-before the schema, an Exception or EndOfStream before the schema retires the
-connection. EndOfStream still reports successful statement completion. Without
-early data, a pre-schema Exception permits reuse when all queued output has
-been taken and flushed, subject to the terminal-code and first-response
-settings rules below. An Exception after the schema always retires the
-connection, including after `finish_insert`.
-The server may have stopped reading inside a block, so sending the terminator
-does not establish safe alignment. An Exception while the initial request
-remains queued also retires it. Protocol failures, including a
-failed `finish()`, discard queued output and fail the connection. Discard the
-socket whenever the state is `Failed`. There is no successful EndOfStream
-after an Exception.
-Drain all events even when `feed` reports a protocol error. `finish()` still
-means transport EOF, not end of INSERT input.
+Wait for the schema if it needs validation before completing the upload. On a
+mismatch, close the socket before sending the terminator. Rows the server has
+already committed can survive the close. Once the terminator is sent, checking
+the schema can no longer stop the INSERT.
+
+`finish_insert()` queues the empty Data marker that ends the upload. In
+`Inserting` it moves to `FinishingInsert` at once. Flush the marker, then keep
+feeding and draining through `Event::EndOfStream`. Log and ProfileEvents can
+arrive at any point, and some server versions send Progress after the
+terminator. `finish()` means transport EOF, not end of INSERT input.
+
+An Exception at any phase arrives as `Event::Exception` and discards queued
+upload bytes. Stop uploading and report it. No EndOfStream follows it. Whether
+the connection survives:
+
+- Exception after the schema, including after `finish_insert`: retired. The
+  server may have stopped reading inside a block, so the terminator does not
+  restore alignment.
+- Exception or EndOfStream before the schema, after early `insert_data`:
+  retired. EndOfStream still means the statement succeeded.
+- Exception before the schema, without early data: reusable once all queued
+  output has been taken and flushed, subject to the Exception rules under
+  Contract. If the initial request is still queued, retired.
+- Protocol failures, including a failed `finish()`: queued output is
+  discarded and the state is `Failed`. Discard the socket whenever the state
+  is `Failed`.
+
+Drain all events even when `feed` reports a protocol error.
 
 Uncompressed outbound blocks use one scan and one copy into the output queue.
 Compressed blocks use the same scan, then write LZ4 frames into the queue. The
@@ -434,8 +435,10 @@ is drained.
   go straight to their event buffers. On a live connection `feed(&[])` is a
   no-op.
 - `query` and `ping` are rejected with `InvalidState` until every queued event
-  is drained, and while any server packet is partly received. So a Query is
-  never queued behind an undelivered Exception that ends the connection.
+  is drained, and while any server packet is partly received, even though
+  `state()` still reports `Ready`. So a Query is never queued behind an
+  undelivered Exception that ends the connection, and a Pong whose packet code
+  straddled the `ping` call is never taken as its reply.
 - A server Exception is an event and the last of its exchange: no EndOfStream,
   Log, or ProfileEvents follows it. It is terminal during the handshake and
   pre-query phase: `State::Failed(FailureKind::ServerException)`. At
@@ -463,12 +466,9 @@ is drained.
   - Once a query context exists, other query errors normally leave the
     connection reusable. The wire does not identify every server throw site,
     so a driver must still honor transport EOF and I/O failures.
-  - INSERT Exceptions during `Inserting` or `FinishingInsert`, or while output
-    remains queued, fail the connection. A pre-schema Exception follows the
-    SELECT reuse rules only if no early data was queued and the initial
-    output was taken and flushed. Queued upload bytes are discarded.
-    `take_output` transfers ownership to the driver, which must flush all
-    transferred bytes in order before reusing the connection.
+  - INSERT Exceptions follow the rules under INSERT exchange. `take_output`
+    transfers ownership to the driver, which must flush all transferred bytes
+    in order before reusing the connection.
 - There is no Cancel packet and no reset. A driver that abandons a query before
   its EndOfStream or Exception, for example on a timeout, must discard the
   `Connection` and its socket rather than reuse them.
@@ -500,11 +500,10 @@ is drained.
 - At revision 54460 the server never echoes the query ID. A binding that needs
   one, to correlate logs or `system.query_log`, must generate it and pass it
   with `Query::with_query_id`.
-- Query support is limited to statements whose complete response uses the
-  initial SELECT result exchange, including fully specified inline INSERTs
-  and INSERT SELECT. Use `insert` for a client-fed INSERT.
-  input(), external tables, parallel-replica exchanges and cancellation are not
-  supported. The engine does not parse SQL to classify statements.
+- `query` covers statements whose response is the plain SELECT exchange,
+  including inline INSERTs and INSERT SELECT. See the INSERT table above.
+  `input()`, external tables, parallel-replica exchanges, and cancellation are
+  not supported.
 - The engine frames result blocks with core's scanner, so a result column type
   core cannot decode fails the whole connection with `ProtocolError::Decode`.
 - `output_format_native_encode_types_in_binary_format` accepts only `"0"` in
@@ -531,10 +530,6 @@ is drained.
   `feed` counts and drops later bytes and returns `Ok`. `finish` returns
   `TrailingInput` if any bytes followed, otherwise `Ok`, regardless of how
   the stream was split into chunks.
-- `ping` is rejected with `InvalidState` while any server packet is partly
-  received, even though `state()` still reports `Ready`. Otherwise a Pong
-  whose packet code straddled the `ping` call would be accepted as its reply,
-  although the same bytes in one chunk are an `UnexpectedPacket`.
 - A too-long client `password` or `quota_key` is reported as `StringTooLong`
   with `length: None`, so the error does not disclose the secret's length.
 - `finish` marks transport EOF. It closes a `Ready` connection and reports

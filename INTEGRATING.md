@@ -5,8 +5,9 @@ This is a high-level guide for maintainers of the ClickHouse language clients wh
 This crate decodes ClickHouse `FORMAT Native` result bytes into owned, typed,
 columnar buffers, and encodes those buffers back into `FORMAT Native` bytes for
 `INSERT`. It also reads ClickHouse LZ4/ZSTD/NONE compression frames and writes LZ4
-frames. Transport, TCP packets, query APIs, and host object materialization stay
-outside core.
+frames. The sibling crate `ch-tcp-proto` handles native TCP packets without
+doing I/O. Sockets, query APIs, and host object materialization stay with the
+client.
 
 ## Where It Fits
 
@@ -24,10 +25,10 @@ Client query API
       |  response bytes or TCP packets
       v
 +-------------------------------+
-| Client-owned byte handling    |
-| strip packet framing, use     |
-| core compression codec,       |
-| handle progress/errors/EOF    |
+| Byte handling                 |
+| HTTP: client + core codec     |
+| TCP: ch-tcp-proto engine      |
+| progress, errors, EOF         |
 +-------------------------------+
       |
       |  raw Native block bytes
@@ -54,9 +55,9 @@ Client query API
 Public client result API
 ```
 
-The client owns HTTP responses and native TCP packets. It can use core's
-compression codec to obtain raw Native block bytes, then use the Native codec
-to obtain typed columnar buffers.
+Over HTTP the client uses core's compression codec to get raw Native bytes.
+Over TCP `ch-tcp-proto` does that and emits each Native block as an event.
+Either way, the Native codec turns those bytes into typed columnar buffers.
 
 ## What This Is
 
@@ -78,10 +79,6 @@ The crate exposes Rust APIs today. Non-Rust clients should build a small, langua
 
 That wrapper is where each client should integrate its runtime, packaging, public result API, async model, fallback behavior, and host value policies. Keeping that layer client-owned is the practical path right now because those concerns differ substantially across Python, JavaScript, Java, C#, Go, and C++.
 
-The Python POC uses a PyO3 extension crate that depends on `ch-core-rs`, decodes Native bytes, exposes Python rows/columns, and implements `__arrow_c_stream__` by wrapping the core's Arrow stream export.
-
-One important caveat: the Python POC predates the current numeric `DecodeOptions.protocol_revision` model. Its public `has_block_info` boolean is useful as POC context, but downstream bindings should copy the core's numeric revision model instead.
-
 Candidate bridge choices:
 
 | Client  | Practical bridge                                          |
@@ -97,7 +94,7 @@ Candidate bridge choices:
 ### Depending On The Crate
 
 Pin the crate by release tag, for example
-`ch-core-rs = { git = "https://github.com/ClickHouse/ch-core-rs.git", tag = "v0.1.0" }`.
+`ch-core-rs = { git = "https://github.com/ClickHouse/ch-core-rs.git", tag = "v0.3.6" }`.
 Releases are semver git tags, each documented in `CHANGELOG.md`; watch the
 changelog when you repin. Commit `Cargo.lock` in the binding repo so wheel and
 native-extension builds are reproducible. The crate is not on crates.io by
@@ -123,85 +120,35 @@ For INSERT, the default encode APIs write textual headers. If a binding uses an
 `encode_*_binary_types` API, it must set
 `input_format_native_decode_types_in_binary_format=1` on the ClickHouse request.
 
-The same model applies over TCP. The sans-I/O engine in `crates/ch-tcp-proto`
-owns the handshake, revision gating, packet framing, and server packet
-dispatch. It reports Progress, ProfileInfo, Log, ProfileEvents, Totals,
-Extremes, Exception, and EndOfStream as typed events. It does not own sockets,
-TLS, timeouts, pooling, or cancellation: there is no Cancel packet yet, so a
-driver that abandons a query mid-stream must discard the connection. The first
-engine handles SELECT and INSERT with optional compression.
-Use `Connection::with_compression(true)` to enable it for both directions.
-The engine decodes NONE, LZ4, and ZSTD frames without choosing the server's
-codec. Outbound INSERT blocks use LZ4 frames with at most 1 MiB of plaintext
-each. Packet codes and table names stay raw.
-See `crates/ch-tcp-proto/README.md`
-for the driver loop and a tested `run_select` example.
+Over TCP, use the sans-I/O engine in `crates/ch-tcp-proto`. It owns the
+handshake, revision gating, packet framing, compression, and the SELECT and
+INSERT exchanges, and reports server packets as typed events. The driver owns
+sockets, TLS, timeouts, and pooling. There is no Cancel packet yet, so a
+driver that abandons a query mid-stream must discard the connection. The
+[engine README](crates/ch-tcp-proto/README.md) has the driver loop, the INSERT
+exchange, connection reuse rules, and tested examples.
 
-The engine conservatively fails a query when its first response is an
-Exception and that query sent wire settings. This safely covers settings parse
-errors raised before the server creates a query context, but can also classify
-a reusable syntax error as terminal. A driver must close its socket whenever
-the engine enters `State::Failed`, even if the server has not closed its side.
-Where a binding can safely construct it, an SQL `SETTINGS` clause avoids the
-wire-settings flag and this conservative false positive.
+Points that affect the binding's decode and encode code:
 
-For a client-fed INSERT, such as `INSERT INTO t VALUES` without inline rows,
-call `Connection::insert(Query)`. This queues the Query and the empty Data
-marker that ends external input. Fully specified inline
-VALUES, INSERT SELECT, and inline async INSERTs complete without requesting
-client blocks. They can use `query` or `insert`; an EndOfStream before
-InsertSchema means success with no upload. Do not use `query` for a client-fed
-INSERT. At default settings it fails on the leading TableColumns packet with
-`UnexpectedPacket { packet: 11, state: Querying }`. If
-`input_format_defaults_for_omitted_fields=0` suppresses that packet, it has no
-upload API and both driver and server can wait indefinitely.
-
-To use the server schema for encoding, flush the initial output and wait for
-`Event::InsertSchema`, EndOfStream, or Exception. Decode the zero-row block at
-`effective_revision()` to obtain the expected columns. Match column names and
-types to the schema. The server can reorder columns, fill omitted columns, drop
-unknown columns, and coerce mismatched types. Encode each client batch with
-`EncodeOptions::protocol_revision` set to `effective_revision()` and pass one
-encoded block at a time to `insert_data`. Flush queued output between blocks
-to bound upload memory.
-
-For a statement known to take client blocks, the driver may queue the whole
-upload before `InsertSchema`. After at least one early block, `finish_insert`
-can also queue the terminator before the schema. The state stays
-`AwaitingInsertSchema` until the schema arrives, then moves to `FinishingInsert`
-if the terminator is queued or `Inserting` if the upload is still open. Once
-the driver sends the terminator, schema validation can no longer stop the
-insert. Wait for the schema before calling `finish_insert` if validation must
-happen first.
-
-Flush the terminator and continue reading through EndOfStream or Exception.
-`finish` marks transport EOF and does not finish an upload. Upload calls can
-continue through partial or queued Log and ProfileEvents packets. Drain other
-packets before continuing the upload, including `InsertSchema` and
-TableColumns. TableColumns metadata preserves raw bytes, including non-UTF-8
-literals. Its retention cap can truncate the metadata without failing the
-upload.
-
-An Exception after the schema fails the connection, including after
-`finish_insert`. Once early data is queued, an Exception or EndOfStream before
-the schema retires the connection. EndOfStream still reports a successful
-statement. Without early data, pre-schema Exceptions follow the ordinary query
-reuse rules once the initial request has been taken and flushed. Flush all
-transferred output in order before reusing the connection.
-
-Each `Event::Data` payload is exactly one complete Native block at the
-connection's `effective_revision()`, and the payloads concatenate into one
-Native stream. Either feed that stream to `StreamDecoder`, or decode each
-payload as it arrives with `ByteReader` plus `decode_next_block` into a
-`ch_core_rs::batch::ColBatch`. Prefer the per-payload form: `StreamDecoder`
-scans for block boundaries again before decoding, while the engine has already
-found them. The engine README has a tested `decode_payload` snippet.
-
-A TCP SELECT result with columns starts with a zero-row Data block that carries
-only the schema, which HTTP `FORMAT Native` does not send. Both decode paths
-return it as a zero-row `ColBatch` first, so bindings must tolerate zero-row
-batches on TCP even where their HTTP path never saw one. A result with no
-columns need not send a schema block.
+- Each `Event::Data` payload is one complete Native block at
+  `effective_revision()`. Decode it with `ByteReader` plus
+  `decode_next_block`. Feeding the concatenated payloads to `StreamDecoder`
+  also works but scans block boundaries a second time.
+- A TCP SELECT with columns starts with a zero-row block that carries only the
+  schema. HTTP `FORMAT Native` does not send one, so bindings must accept
+  zero-row batches on TCP.
+- For a client-fed INSERT, call `Connection::insert`, decode the
+  `Event::InsertSchema` block at `effective_revision()`, encode each batch with
+  `EncodeOptions::protocol_revision` set to the same value, and pass one block
+  at a time to `insert_data`. The server can reorder columns, fill omitted
+  ones, drop unknown ones, and coerce types, so match by name. Build Variant
+  columns in the schema's member order. `parse_wire_type` keeps that order,
+  and once the schema has arrived `insert_data` rejects a mismatch with
+  `InsertBlockError::VariantOrderMismatch`.
+- The engine fails a query whose first response is an Exception if the query
+  sent wire settings, even when the server would keep the socket open. Close
+  the socket whenever the engine enters `State::Failed`. A SQL `SETTINGS`
+  clause avoids this.
 
 Not all clients have a ready-to-use `FORMAT Native` result path today. Part of the integration task for those clients is to add or reuse a path that can request `FORMAT Native` and expose the resulting decompressed byte stream to the Rust decoder.
 
@@ -232,13 +179,16 @@ modern per-column marker while staying below revision 54492's unsupported
 String size-stream layout. That is the concrete shape bindings should reproduce
 when they request protocol-framed Native over HTTP at that revision.
 
-### One Block At A Time For TCP
+### Framing Native Blocks Yourself
+
+`ch-tcp-proto` already does this. This section is for a client that frames
+TCP packets itself, or reads HTTP `compress=1` output.
 
 To decode one complete block, use `native::varint::ByteReader` plus
 `native::decode::decode_next_block`. To find its boundary without decoding,
 use the scanner below. Set `DecodeOptions.protocol_revision` to the
-connection's effective revision. The first engine advertises 54460; core's
-decode ceiling remains 54485.
+connection's effective revision. `ch-tcp-proto` advertises 54460. Core's
+decode ceiling is 54485.
 
 For an uncompressed body, construct
 `native::stream_decoder::BlockScanner` with `DecodeOptions.protocol_revision`
@@ -394,13 +344,6 @@ columns. Advance the outer input by the `consumed` field from
 retains incomplete block bytes, supplies the decode options, and imposes its
 own block byte limit.
 
-`ch-tcp-proto` uses this scanner for revision-54460 SELECTs, compressed or not.
-With compression it scans the decompressed frames of each block.
-Its `Event::Data` payloads concatenate into a framed Native result stream for
-the ordinary streaming API above. The TCP empty end-of-data marker is consumed
-by the engine; schema-only result blocks remain in the byte stream. Other
-packet bodies arrive through separate event variants.
-
 ## Encoding For Insert
 
 The core also runs the inverse direction: it encodes the same `Column` buffers back into `FORMAT Native` block bytes a server accepts for `INSERT ... FORMAT Native`. A binding can build an insert path on the same columnar model it already uses for results.
@@ -448,7 +391,7 @@ The core stops at typed buffers plus ClickHouse logical type metadata. The bindi
 - Future type policy as the core grows.
 - Unsupported-type fallback policy, for example returning a clear error or retrying through the existing client path.
 
-The Python POC may be a useful reference for this split. The core decodes `DateTime64` as `i64` ticks plus schema metadata. The PyO3 binding decides how to turn that into Python `datetime` objects, how to handle UTC-equivalent timezones, how to expose rows and columns, and how to package the Arrow C Stream as a Python capsule.
+The Python binding in clickhouse-connect is a working reference for this split. The core decodes `DateTime64` as `i64` ticks plus schema metadata. The PyO3 binding decides how to turn that into Python `datetime` objects, how to handle UTC-equivalent timezones, how to expose rows and columns, and how to package the Arrow C Stream as a Python capsule.
 
 ## Suggested Way Forward
 

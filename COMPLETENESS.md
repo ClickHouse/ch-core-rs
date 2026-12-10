@@ -11,8 +11,7 @@ given client happens to support." There are two tracks:
   type and the Native wire features needed to read real results. "Done" for a
   type means its wire layout is confirmed against the server source and its
   decoded values are verified against a live server.
-- **Encode (insert path)** - active since 2026-07-01 and currently at parity
-  with decode: every type the crate decodes it also encodes into `FORMAT Native`
+- **Encode (insert path)** - at parity with decode: every type the crate decodes it also encodes into `FORMAT Native`
   block bytes for `INSERT`. Keep parity as decode grows, preferring to land each
   new type's encode in the same change.
 
@@ -21,97 +20,12 @@ ClickHouse releases, and a few types changed wire layout across releases, so wha
 the decoder must handle depends on the version it is decoding against. See
 "Version awareness" below.
 
-The native TCP protocol engine and per-runtime binding adapters are separate and
-out of scope here; see "Out of scope" at the bottom and the README roadmap.
+The native TCP protocol engine (`crates/ch-tcp-proto`) and per-runtime binding
+adapters are out of scope here. See the README roadmap.
 
-This is a living document. Work proceeds as a loop:
-
-1. Read the Context Handoff block. If the user named a target, do that. Otherwise
-   take the handoff's recommended next item.
-2. Implement it following the per-item definition of done below.
-3. Check it off.
-4. Rewrite the Context Handoff block so the next agent can continue without
-   re-deriving state. This includes recommending the next item and saying why,
-   so whoever picks up next has a default even if the user gives no direction.
-
-Keep the handoff block honest and current; it is the first thing a fresh agent
-should read. The recommendation is a default, never a constraint: the user can
-redirect to any item at any time.
-
----
-
-## Context Handoff
-
-Rewrite this whole block every time you complete and check off an item. It is a
-point-in-time snapshot for the next agent, not a changelog. Keep it short. Always
-include a "Recommended next" with a one-line reason, so the next agent has a
-default; the user may override it.
-
-- **Last updated:** 2026-11-11. Compression frames with method byte 0x90 now
-  decode through the `zstd` crate, which builds libzstd from C source.
-  CityHash128 uses `cityhash-rs`. LZ4 stays hand-written: `lz4_flex` was
-  measured and rejected because it is much slower on repeated data. The type work before
-  this, from 2026-08-31, is unchanged: `MultiPoint` is complete at
-  decode/encode parity against `v26.8.1.2041-lts`. It is a custom name over
-  `Array(Point)`, with no new column buffer or body codec. Geometry now uses
-  the server's explicit fixed order `LineString`, `MultiLineString`,
-  `MultiPolygon`, `Point`, `Polygon`, `Ring`, `MultiPoint`: existing
-  discriminators 0 through 5 remain unchanged, MultiPoint is 6, and intrinsic
-  NULL is 255. Standalone and Geometry decode, encode, zero-row, multi-block,
-  Arrow, captured-fixture, and live INSERT coverage are present.
-- **Protocol checkpoint:** the 26.8 server advertises revision 54492, which
-  enables cumulative-offset String size-stream serialization throughout nested
-  types. This crate does not implement that separate layout yet, so
-  `DBMS_TCP_PROTOCOL_VERSION` and the framed fixture intentionally remain at
-  negotiated revision 54485. BlockInfo and Geometry framing are unchanged.
-- **JSON shared-cell checkpoint, 2026-11-17:** the single-value binary codec
-  decodes and encodes JSON, including JSON nested in containers. Typed paths
-  retain their declared columns, and other paths retain tagged shared cells.
-  Real-server regressions at `v26.8.1.2041-lts` cover revisions 0, 54460 and
-  54485. Bulk Dynamic and JSON shared buffers stay opaque.
-- **Dynamic shared-cell checkpoint, 2026-12-08:** the single-value binary
-  helpers handle Dynamic inside containers and declared JSON paths. Decoded
-  Dynamic values use a single SharedVariant child and intrinsic NULL.
-- **AggregateFunction checkpoint:** decode, encode, streaming, Arrow LargeBinary
-  export, real-server fixtures, and live INSERT coverage are complete for exact
-  base `count` with zero or one argument, canonical
-  `nothingUInt64(Nullable(Nothing))`, exact canonical
-  `nothingNull(Nullable(Nothing))`, and exact base `sum` over the supported plain
-  or Nullable numeric, Decimal, and Enum types. Unknown signatures remain
-  rejected even in zero-row blocks.
-- **AggregateFunction work left paused:** broader direct `nothingUInt64`
-  argument lists, every `nothingNull` argument family beyond the one canonical
-  `Nullable(Nothing)` signature, parameterized internal `nothingNull`, and every
-  other function-specific or combinator-specific state layout. This includes
-  their parser gates, row-boundary scanners, encode validation and writers,
-  Arrow contract decisions, synthetic tests, captured fixtures, and live-server
-  semantic checks. Resume only for a concrete binding or workload requirement,
-  not as an open-ended completeness exercise.
-- **Compression checkpoint, 2026-11-11:** frame decode supports LZ4, ZSTD, and
-  NONE with CityHash128 1.0.2 verification. LZ4 is hand-written, CityHash128
-  uses `cityhash-rs`, and ZSTD uses the `zstd` crate. Frame encoding stays
-  LZ4. Revision-54460 TCP ZSTD fixtures cover small blocks and a block
-  spanning multiple frames at `v26.8.1.2041-lts`.
-  The packet engine advertises revision 54460, separately
-  from core's 54485 ceiling. Sparse and replicated serialization remain deferred
-  until the engine pin rises above 54464.
-- **Sequencing:** type completeness remains ahead of encode-API polish. The
-  sink-based encode API stays deferred until a binding measures the owned
-  `encode_block` allocation as material. Further open-ended
-  `AggregateFunction` work also remains paused because each signature needs a
-  separately confirmed unframed state-boundary codec.
-- **TCP compression checkpoint, 2026-11-17:** the sibling packet engine supports
-  compressed SELECT and INSERT at revision 54460. Outbound blocks use LZ4.
-  Inbound frames accept NONE, LZ4/LZ4HC, and ZSTD. Captured INSERT success,
-  rejection, and recovery before the schema match `v26.8.1.2041-lts`. Cancellation,
-  revision-54492 String size streams, and sparse/replicated serialization remain
-  on the broader roadmap.
-- **Key references:** the MultiPoint and Geometry contract is in
-  `CODEC_CONTRACT.md`. The logical and column models are in
-  `src/schema.rs` and `src/column.rs`; parser, binary descriptor, decode/scan,
-  RowBinary, and encode paths are under `src/native/`; Arrow export is in
-  `src/ffi/`; real-server coverage is in `scripts/gen_fixtures.sh`,
-  `tests/integration.rs`, and `tests/live_insert.rs`.
+This is a living document. Pick the item the user names, implement it to the
+definition of done below, and check it off. Keep in-flight handoff state in
+the agent vault, not here.
 
 ---
 
@@ -632,7 +546,7 @@ where the across-release churn lives.
       Resume only when a concrete binding or workload requires a specific
       missing signature.
 - [x] `Variant(...)` - complete at decode/encode parity. Direct Native BASIC
-      mode 0, canonical alternative ordering, intrinsic NULL discriminator 255,
+      mode 0, server alternative order kept, intrinsic NULL discriminator 255,
       dense child columns, streaming boundary scans, malformed discriminator
       rejection, flat and two-level Arrow Dense Union export through all 255
       alternatives, synthetic plain/zero-row/multi-block/round-trip tests,
@@ -720,29 +634,15 @@ where the across-release churn lives.
       method 0x90. HTTP transport compression such as gzip stays in the
       bindings.
 - [ ] Sparse column serialization - the nonzero custom-serialization marker the
-      decoder currently rejects. Needed wherever the server emits sparse columns.
-      Resolve before opening the binding POC to outside workloads (2026-07-15
-      decision). Server-side sparse encoding has been default-on since 23.7
-      (`ratio_of_defaults_for_sparse_serialization = 0.9375`, introduced
-      experimental in 22.1), so real MergeTree tables commonly hold sparse
-      parts, and the per-part serialization kind can differ within one table.
-      Reach analysis: the custom-serialization marker byte only exists at
-      revision >= 54454, and plain HTTP `FORMAT Native` responds with rev 0
-      framing unless the client sends `client_protocol_version` (this is
-      exactly how `scripts/gen_fixtures.sh` captures the rev 54485 fixture), so
-      a rev 0 client presumably always receives full columns - INFERRED, since
-      without the marker the server has no way to signal sparse; confirm the
-      NativeWriter conversion at the pin. Wire layout per the official Native
-      format spec docs (docs-sourced 2026-07-15, NOT yet source-confirmed; run
-      the `clickhouse-server-reader` workflow before implementing): the marker
-      carries a kind_stack byte of 0x01 for SPARSE, then the column data is two
-      back-to-back streams - first a VarUInt offset stream where each value is
-      the number of default positions before the next non-default value and a
-      value with bit 62 set (`END_OF_GRANULE_FLAG`) terminates the stream, then
-      the non-default values densely packed in the inner type. Special case:
-      for `Nullable(T)` the null map is dropped entirely; the offset stream
-      identifies the non-NULL positions and every other position reconstructs
-      as NULL.
+      decoder currently rejects. Server-side sparse encoding is on by default
+      since 23.7, so real MergeTree tables commonly hold sparse parts. The
+      marker only exists at revision >= 54454. Plain HTTP `FORMAT Native` uses
+      revision 0 unless the client sends `client_protocol_version`, so a
+      revision 0 client presumably always gets full columns (inferred, confirm
+      at the pin). The TCP engine at 54460 is below the sparse revision, so
+      this is needed before the engine revision can go above 54464. Confirm the
+      wire layout with the `clickhouse-server-reader` workflow before
+      implementing.
 - [x] Multiple-stream bulk-state prefix - the per-column read is generalized via
       `read_state_prefix` in `src/native/decode/mod.rs`, so a type with a real
       `deserializeBinaryBulkStatePrefix` declares its prefix in one place instead
@@ -763,8 +663,7 @@ where the across-release churn lives.
 
 ## Encode / insert path
 
-Now in active development (priority shifted here 2026-07-01). The aim is to turn
-columnar input, the same `Column`/`ColBatch` model the decoder produces, into
+The aim is to turn columnar input, the same `Column`/`ColBatch` model the decoder produces, into
 `FORMAT Native` block bytes the server accepts for `INSERT`. Lives in
 `src/native/encode/mod.rs` (`encode_block`, `encode_chunked`, `EncodeOptions`,
 `EncodeError`), the mirror of `src/native/decode/mod.rs`. Framing is the exact inverse
@@ -782,8 +681,8 @@ round-trip guarantees) is documented in the "Encoding" section of
       custom-serialization marker byte (rev >= 54454, 0 = default), revision gated
       to match what `decode_next_block` reads. HTTP `INSERT ... FORMAT Native` is
       parsed at server_revision 0, so encode at `protocol_revision = 0` for HTTP;
-      the stream ends at EOF, no trailing empty block (that terminator is
-      TCP-only, out of the current HTTP scope).
+      the stream ends at EOF, no trailing empty block. The TCP terminator is
+      sent by `ch-tcp-proto`'s `finish_insert`.
 - [x] Encode fixed-width primitives (bulk little-endian write, big-endian
       fallback), the inverse of the `decode_primitive!` path: `Int8`..`Int64`,
       `UInt8`..`UInt64`, `Float32`, `Float64`.
@@ -1006,67 +905,23 @@ encode coverage a subset of decode coverage: a type or wrapper the encoder canno
 yet write must keep returning `EncodeError::UnsupportedType` (or
 `InconsistentBatch` for a type-string/buffer mismatch), never emit wrong bytes.
 
-### Streaming encode and the encode-push overlap (assessment 2026-07-01, nothing to build yet)
+### Streaming encode
 
-The overlap a binding wants on the insert path: encode block N+1 while pushing
-block N's bytes to the server, the mirror of how the query-side binding overlaps
-decoding block N with reading block N+1 off the socket.
+A binding can already overlap encode and push: call `encode_block` per block
+and send block N while encoding block N+1 on its own thread or task. The
+producer holds whole `ColBatch`es, so there is no boundary detection to mirror
+from `StreamDecoder`. Avoid `encode_chunked` on that path, since it encodes
+everything before any byte can be sent. Block size is the caller's choice.
 
-**This overlap is already achievable today with `encode_block`; no new core API is
-required to enable it.** `encode_block(&ColBatch)` is a synchronous, stateless,
-per-block call that returns owned bytes. The binding gets the overlap by running
-the two stages concurrently on its own threads/tasks (threading stays a binding
-concern; the core is synchronous and does no I/O):
+Possible future work, neither needed for the overlap:
 
-```
-encode(batch_1)  encode(batch_2)  encode(batch_3)   <- CPU
-                 push(bytes_1)    push(bytes_2)      <- network
-```
-
-It double-buffers: encode N+1 while pushing N. `encode_block` returning an owned
-`Vec` is convenient here, since the binding can hand that ownership straight to the
-send task.
-
-**Why no streaming encoder is needed for the overlap (the decode asymmetry).**
-`StreamDecoder` is load-bearing on the read side ONLY because input arrives as an
-opaque byte stream whose block boundaries are unknown until parsed, so the binding
-needs the accumulation buffer plus the `block_end` completeness scan to be handed
-complete blocks as bytes dribble in. The encoder is the producer: it already holds
-whole `ColBatch`es, so the pipelining unit is in hand and `encode_block` per block
-is directly usable. There is no fragmentation, no boundary detection, and no
-partial block to reassemble, so there is nothing on the encode side to mirror.
-
-**`encode_chunked` is the anti-pattern for streaming.** It materializes every
-block into one buffer, so all encoding must finish before any bytes can be sent.
-Use `encode_block` per block for the streaming/overlap path; keep `encode_chunked`
-for the "I already hold the whole result and just want the bytes" case.
-
-**Block granularity is the binding's lever.** `encode_block` does not split a large
-batch internally, by design: the producer chooses block size by how it slices its
-source into `ColBatch`es, exactly as the server chooses it on the query side via
-`max_block_size`. Overlap granularity equals block size.
-
-Potential future work, in value order. None of it is required for the overlap:
-
-- [ ] **Sink-based encode (deferred 2026-07-15; polish, not a blocker)** (the
-      one modest, real win for the overlap path): write
-      a block straight into a caller-provided `&mut Vec<u8>` / `impl io::Write`
-      instead of returning an owned `Vec`, so a binding can encode directly into
-      its transport send buffer and skip an allocation plus copy per block. The
-      private `encode_block_into(&mut Vec<u8>, ...)` already does exactly this
-      internally; exposing it (or an `io::Write` variant) is a few lines. Pick
-      it up when a binding measures the per-block allocation as mattering, not
-      before; Tier 3 type coverage comes first.
-- [ ] **`StreamEncoder` (ergonomics and safety, NOT overlap).** A thin feed/finish
-      state machine over `encode_block`: pin the first fed batch's schema and
-      reject a later mismatch (the mirror of `StreamDecoder`'s
-      `BlockSchemaMismatch`), use `finish()` as the hook for the TCP trailing
-      empty-block terminator (a no-op for HTTP), and give it a feed/finish shape
-      symmetric with `StreamDecoder` so bindings use one mental model both
-      directions. Note the fragmentation asymmetry: encode `feed(batch)` yields
-      exactly one block's bytes, whereas decode `feed(chunk)` can yield several
-      batches. Sequence it after type coverage catches up, or whenever a binding
-      needs the schema guard or the TCP terminator.
+- [ ] **Sink-based encode.** Write a block into a caller-provided
+      `&mut Vec<u8>` or `impl io::Write` to save one allocation and copy per
+      block. The crate-internal `encode_block_into` already does this. Pick it
+      up when a binding measures the allocation as mattering.
+- [ ] **`StreamEncoder`.** A feed/finish wrapper over `encode_block` that pins
+      the first batch's schema and rejects later mismatches, symmetric with
+      `StreamDecoder`. Build it when a binding needs the schema guard.
 
 ## Policy decisions to resolve
 
@@ -1075,9 +930,6 @@ outcome in `CODEC_CONTRACT.md`.
 
 - [ ] `String` export as Arrow `u` (Utf8) vs `z` (Binary), or a binding-selected
       option. ClickHouse `String` is arbitrary bytes; current export is `u`.
-- [ ] Numeric effective-protocol-revision API. The Python POC used a stale
-      `has_block_info` boolean; the core now takes `protocol_revision: u64`. Any
-      production binding must compute/expose the numeric revision.
 - [ ] Server version as a decode input. `protocol_revision` gates block framing,
       but a few types' layouts are tied to the ClickHouse release, not the
       revision. Decide whether `DecodeOptions` should also carry the negotiated
@@ -1125,22 +977,3 @@ outcome in `CODEC_CONTRACT.md`.
       fixtures were recaptured from 26.8 at negotiated revision 54485. Do not bump
       to the server's current revision 54492 until the separate String size-stream
       serialization is implemented.
-
----
-
-## Out of scope for this tracker
-
-The original HTTP `FORMAT Native` completeness bar remains the type-coverage
-baseline. TCP phase 1 adds the separate `compression` codec and captured
-revision-54460 block bodies. Native decode APIs still accept plaintext; callers
-use the compression APIs to unwrap ClickHouse frames first. The packet engine
-is a separate sibling crate, not part of this codec's type-completeness bar.
-
-Tracked elsewhere (README roadmap), intentionally not part of this tracker:
-
-- The native TCP protocol engine, `crates/ch-tcp-proto`: handshake, Ping, and
-  SELECT and INSERT with optional compression at revision 54460. Cancellation
-  is tracked in its README and the root README roadmap.
-- Per-runtime zero-copy adapters in the bindings (those live in the client
-  repos).
-- Row-major materialization (a binding concern by design).

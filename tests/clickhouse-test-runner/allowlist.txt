@@ -11,9 +11,9 @@
 # The known failures are at the end of this file, one section per group.
 # KNOWN_FAILURES=<id> selects the tests of a group (see README.md).
 #
-# Running: http 10302, tcp 10419 (10256 over both protocols,
+# Running: http 10304, tcp 10421 (10258 over both protocols,
 # 163 only=tcp, 0 only=http, 0 known=http, 46 known=tcp).
-# Known failures: 411 tests in 17 groups (6 decoder, 5 engine,
+# Known failures: 409 tests in 17 groups (6 decoder, 5 engine,
 # 6 shim).
 
 00001_select_1
@@ -4270,6 +4270,7 @@
 03040_dynamic_type_alters_1_compact_merge_tree
 03040_dynamic_type_alters_1_memory
 03040_dynamic_type_alters_1_wide_merge_tree
+03040_dynamic_type_alters_2_compact_merge_tree
 03040_dynamic_type_alters_2_wide_merge_tree
 03040_recursive_cte_postgres_6
 03041_analyzer_gigachad_join
@@ -5117,6 +5118,7 @@
 03381_query_result_cache_table_subqueries
 03381_query_result_cache_union_subqueries
 03381_remote_constants
+03382_dynamic_serialization_default_settings
 03389_regexp_rewrite_nullable_group_by
 03390_non_constant_case
 03391_logical_error_sort_column
@@ -10558,23 +10560,19 @@
 # 05427_json_shared_typed_paths_cache_key_collision  # [decoder-json-shared-typed-paths]
 
 #-----------------------------------------------------------------------------
-# [decoder-binary-value-nested-dynamic] decoder: decode_binary_value cannot
-# read a Dynamic value in a container
+# [decoder-binary-value-variant] decoder: decode_binary_value cannot read a
+# Variant value
 #   A value in the shared variant of a Dynamic column is binary-encoded with
-#   its type. decode_binary_value has no case for Dynamic inside Array.
+#   its type. decode_binary_value returns Unsupported for Variant, also inside
+#   a container.
 #   Reproduction:
-#     SELECT [1::Dynamic, 'a'::Dynamic]::Dynamic(max_types=0) AS d, then
-#     read_binary_type_prefix + decode_binary_value of the shared cell
-#     -- unsupported binary value type: Dynamic; expected ['1','a']
-#   03040_dynamic_type_alters_2_compact_merge_tree fails only in some runs
-#   (3 of 260 at -j 8), when the server puts its Array(Dynamic) value into
-#   the shared variant.
+#     SELECT [1::UInt64, 'a']::Array(Variant(String, UInt64))::Dynamic(max_types=0)
+#     AS d, then read_binary_type_prefix + decode_binary_value of the shared cell
+#     -- unsupported binary value type: Variant(String, UInt64)
 #   Protocols: http, tcp
 #   Issue: not filed yet
-#   Tests: http 3, tcp 3
-# 03036_dynamic_read_shared_subcolumns_small  # [decoder-binary-value-nested-dynamic]
-# 03040_dynamic_type_alters_2_compact_merge_tree  # [decoder-binary-value-nested-dynamic]
-# 03382_dynamic_serialization_default_settings  # [decoder-binary-value-nested-dynamic]
+#   Tests: http 1, tcp 1
+# 03036_dynamic_read_shared_subcolumns_small  # [decoder-binary-value-variant]
 
 #-----------------------------------------------------------------------------
 # [decoder-binary-type-json-shared] decoder: read_binary_type_prefix rejects a
