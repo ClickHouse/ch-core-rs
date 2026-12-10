@@ -1109,3 +1109,28 @@ fn deeply_nested_json_in_dynamic_stream_errors_instead_of_overflowing() {
         Err(DecodeError::InvalidJson { .. }) | Err(DecodeError::InvalidDynamic { .. })
     ));
 }
+
+#[test]
+fn quoted_json_paths_accept_type_without_intervening_space() {
+    for (compact, spaced, expected_path) in [
+        ("JSON(`a`Int64)", "JSON(`a` Int64)", "a"),
+        ("JSON(\"a\"Int64)", "JSON(\"a\" Int64)", "a"),
+        ("JSON(a.\"b\"Int64)", "JSON(a.\"b\" Int64)", "a.b"),
+    ] {
+        let parsed = parse_ch_type(compact);
+        assert_eq!(parsed, parse_ch_type(spaced), "{compact}");
+        assert!(matches!(
+            parsed,
+            Some(ChType::Json {
+                ref typed_paths,
+                ref skip_paths,
+                ref skip_regexps,
+                ..
+            }) if typed_paths == &[(expected_path.to_string(), ChType::Int64)]
+                && skip_paths.is_empty()
+                && skip_regexps.is_empty()
+        ));
+    }
+    assert_eq!(parse_ch_type("JSON(SKIP \"a\"extra)"), None);
+    assert_eq!(parse_ch_type("JSON(foo\"bar Int64)"), None);
+}

@@ -1107,10 +1107,11 @@ fn parse_json_path_prefix(s: &str) -> Option<(String, &str)> {
             path.push('.');
         }
         first = false;
-        match bytes.get(pos) {
+        let quoted = match bytes.get(pos) {
             Some(&quote @ (b'`' | b'"')) => {
                 pos += 1;
                 path.push_str(&parse_quoted_name(bytes, &mut pos, quote)?);
+                true
             }
             Some(_) => {
                 let start = pos;
@@ -1122,12 +1123,14 @@ fn parse_json_path_prefix(s: &str) -> Option<(String, &str)> {
                     return None;
                 }
                 path.push_str(s.get(start..pos)?);
+                false
             }
             None => return None,
-        }
+        };
         match bytes.get(pos) {
             Some(&b'.') => pos += 1,
             Some(&b' ') | None => return Some((path, s.get(pos..)?)),
+            Some(_) if quoted => return Some((path, s.get(pos..)?)),
             Some(_) => return None,
         }
     }
