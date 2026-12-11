@@ -932,6 +932,45 @@ fn json_param_and_quoting_roundtrip() {
 }
 
 #[test]
+fn json_double_quoted_paths_match_server_names() {
+    for (input, expected_canonical) in [
+        (r#"JSON("a" Int64)"#, "JSON(a Int64)"),
+        (r#"JSON(a."b" Int64)"#, "JSON(`a.b` Int64)"),
+        (r#"JSON("a"."b  c" Int64)"#, "JSON(`a.b  c` Int64)"),
+        (r#"JSON("a,b" Int64)"#, "JSON(`a,b` Int64)"),
+        (r#"JSON("a""b" Int64)"#, "JSON(`a\"b` Int64)"),
+        (r#"JSON("SKIP" Int8)"#, "JSON(`SKIP` Int8)"),
+        (
+            r#"JSON("max_dynamic_paths" Int64)"#,
+            "JSON(max_dynamic_paths Int64)",
+        ),
+        (r#"JSON(SKIP "a")"#, "JSON(SKIP a)"),
+        (r#"JSON(SKIP a."b")"#, "JSON(SKIP `a.b`)"),
+        (
+            r#"JSON(a."b" Int64, SKIP "c")"#,
+            "JSON(`a.b` Int64, SKIP c)",
+        ),
+    ] {
+        let parsed = parse_ch_type(input).unwrap_or_else(|| panic!("should parse {input}"));
+        let expected = parse_ch_type(expected_canonical)
+            .unwrap_or_else(|| panic!("canonical should parse {expected_canonical}"));
+        assert_eq!(parsed, expected, "{input}");
+        assert_eq!(parsed.to_string(), expected_canonical, "{input}");
+    }
+
+    for bad in [
+        r#"JSON("a Int64)"#,
+        r#"JSON("a"b Int64)"#,
+        r#"JSON(a..b Int64)"#,
+        r#"JSON(.a Int64)"#,
+        r#"JSON(a. Int64)"#,
+        r#"JSON(SKIP "a)"#,
+    ] {
+        assert_eq!(parse_ch_type(bad), None, "should reject {bad}");
+    }
+}
+
+#[test]
 fn reject_malformed_json_structure() {
     // V3 (structure word 4) is MergeTree-only and never emitted by NativeWriter.
     let word_four = BlockBuilder::new()
@@ -1069,4 +1108,29 @@ fn deeply_nested_json_in_dynamic_stream_errors_instead_of_overflowing() {
         block_end(&block, &DecodeOptions::default()),
         Err(DecodeError::InvalidJson { .. }) | Err(DecodeError::InvalidDynamic { .. })
     ));
+}
+
+#[test]
+fn quoted_json_paths_accept_type_without_intervening_space() {
+    for (compact, spaced, expected_path) in [
+        ("JSON(`a`Int64)", "JSON(`a` Int64)", "a"),
+        ("JSON(\"a\"Int64)", "JSON(\"a\" Int64)", "a"),
+        ("JSON(a.\"b\"Int64)", "JSON(a.\"b\" Int64)", "a.b"),
+    ] {
+        let parsed = parse_ch_type(compact);
+        assert_eq!(parsed, parse_ch_type(spaced), "{compact}");
+        assert!(matches!(
+            parsed,
+            Some(ChType::Json {
+                ref typed_paths,
+                ref skip_paths,
+                ref skip_regexps,
+                ..
+            }) if typed_paths == &[(expected_path.to_string(), ChType::Int64)]
+                && skip_paths.is_empty()
+                && skip_regexps.is_empty()
+        ));
+    }
+    assert_eq!(parse_ch_type("JSON(SKIP \"a\"extra)"), None);
+    assert_eq!(parse_ch_type("JSON(foo\"bar Int64)"), None);
 }

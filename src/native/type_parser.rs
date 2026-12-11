@@ -80,13 +80,13 @@ enum TypeParseMode<'a> {
 /// Rewrite insignificant whitespace in a type name to the canonical spacing
 /// the arms of [`parse_ch_type_depth`] expect, leaving quoted text untouched.
 ///
-/// Outside `'...'` and `` `...` `` spans (backslash escapes honored, as in
-/// [`split_top_level_commas`]), every run of ASCII whitespace becomes one
-/// space, and that space is dropped at either end of the string, after `(`,
-/// and before `(`, `)`, or `,`. The single space after a comma is kept,
-/// because the canonical form has it and some arms store their arguments
-/// verbatim (an `AggregateFunction` parameter list, for example), so removing
-/// it would change what `Display` writes back.
+/// Outside `'...'`, `` `...` ``, and `"..."` spans (backslash escapes and doubled
+/// identifier quotes honored, as in [`split_top_level_commas`]), every run of
+/// ASCII whitespace becomes one space, and that space is dropped at either end
+/// of the string, after `(`, and before `(`, `)`, or `,`. The single space after
+/// a comma is kept, because the canonical form has it and some arms store
+/// their arguments verbatim (an `AggregateFunction` parameter list, for
+/// example), so removing it would change what `Display` writes back.
 ///
 /// A canonical name, which is everything a Native block header carries, needs
 /// no rewrite and is returned borrowed, so the decode path does not allocate.
@@ -123,7 +123,7 @@ pub(crate) fn normalize_type_whitespace(s: &str) -> Cow<'_, str> {
             }
             continue;
         }
-        let end = if b == b'\'' || b == b'`' {
+        let end = if matches!(b, b'\'' | b'`' | b'"') {
             quoted_span_end(bytes, i)
         } else {
             i + 1
@@ -150,7 +150,13 @@ fn quoted_span_end(bytes: &[u8], start: usize) -> usize {
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
-            b if b == quote => return i + 1,
+            b if b == quote => {
+                if matches!(quote, b'`' | b'"') && bytes.get(i + 1) == Some(&quote) {
+                    i += 2;
+                } else {
+                    return i + 1;
+                }
+            }
             _ => i += 1,
         }
     }
@@ -1096,56 +1102,75 @@ fn json_named_argument<'a>(part: &'a str, name: &str) -> Option<&'a str> {
         .map(|value| value.trim_matches(' '))
 }
 
+/// Parse a `JSON` path prefix at the start of `s`, returning `(path, rest)`.
+///
+/// Each `.`-separated segment is either a quoted identifier (`` `...` `` or
+/// `"..."`, decoded via [`parse_quoted_name`]) or a bare token up to the next
+/// `.`, space, or end of input. Both whole-path quoted forms (`"a.b"`,
+/// `` `a.b` ``) and per-segment quoted forms (`a."b"`, `"a"."b"`) decode to
+/// the unquoted server path.
+fn parse_json_path_prefix(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let mut path = String::new();
+    let mut first = true;
+    loop {
+        if !first {
+            path.push('.');
+        }
+        first = false;
+        let quoted = match bytes.get(pos) {
+            Some(&quote @ (b'`' | b'"')) => {
+                pos += 1;
+                path.push_str(&parse_quoted_name(bytes, &mut pos, quote)?);
+                true
+            }
+            Some(_) => {
+                let start = pos;
+                while pos < bytes.len() && !matches!(bytes[pos], b'.' | b' ' | b'`' | b'"' | b'\'')
+                {
+                    pos += 1;
+                }
+                if pos == start {
+                    return None;
+                }
+                path.push_str(s.get(start..pos)?);
+                false
+            }
+            None => return None,
+        };
+        match bytes.get(pos) {
+            Some(&b'.') => pos += 1,
+            Some(&b' ') | None => return Some((path, s.get(pos..)?)),
+            Some(_) if quoted => return Some((path, s.get(pos..)?)),
+            Some(_) => return None,
+        }
+    }
+}
+
 /// Parse one `JSON` typed path `<path> <TypeName>` into a `(path, type)` pair.
 ///
-/// The path is either a whole-path backtick-quoted string (any bytes, via
-/// [`parse_back_quoted_name`]) or a bare token running to the first space (which
-/// permits a dotted path like `a.b.c` that is not a valid single identifier).
-/// The remainder after the path is the element type, parsed at `depth + 1`.
+/// The path is parsed by [`parse_json_path_prefix`]; the remainder after the
+/// separating space is the element type, parsed at `depth + 1`.
 fn parse_json_typed_path(
     part: &str,
     depth: usize,
     mode: TypeParseMode<'_>,
 ) -> Option<(String, ChType)> {
-    let bytes = part.as_bytes();
-    if bytes.first() == Some(&b'`') {
-        let mut pos = 1usize;
-        let name = parse_back_quoted_name(bytes, &mut pos)?;
-        let rest = part.get(pos..)?.trim_matches(' ');
-        if rest.is_empty() {
-            return None;
-        }
-        let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
-        Some((name, ch_type))
-    } else {
-        let (path, rest) = part.split_once(' ')?;
-        let rest = rest.trim_matches(' ');
-        if path.is_empty() || rest.is_empty() {
-            return None;
-        }
-        let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
-        Some((path.to_string(), ch_type))
+    let (path, rest) = parse_json_path_prefix(part)?;
+    let rest = rest.trim_matches(' ');
+    if path.is_empty() || rest.is_empty() {
+        return None;
     }
+    let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
+    Some((path, ch_type))
 }
 
-/// Parse a bare or backtick-quoted `JSON` path token that carries no trailing
-/// type (a `SKIP <path>` entry). A bare token may be a dotted path but must not
-/// contain a space; a backtick-quoted token must be the whole remainder.
+/// Parse a bare or quoted `JSON` path token that carries no trailing type (a
+/// `SKIP <path>` entry).
 fn parse_json_path_token(token: &str) -> Option<String> {
-    let bytes = token.as_bytes();
-    if bytes.first() == Some(&b'`') {
-        let mut pos = 1usize;
-        let name = parse_back_quoted_name(bytes, &mut pos)?;
-        token
-            .get(pos..)?
-            .trim_matches(' ')
-            .is_empty()
-            .then_some(name)
-    } else if token.is_empty() || token.contains(' ') {
-        None
-    } else {
-        Some(token.to_string())
-    }
+    let (path, rest) = parse_json_path_prefix(token)?;
+    rest.trim_matches(' ').is_empty().then_some(path)
 }
 
 /// Parse a single-quoted string literal (a `SKIP REGEXP '<regex>'` value),
@@ -1412,12 +1437,12 @@ fn parse_tuple_elements(
 
 /// Split a tuple element list on the commas at nesting depth 0, skipping over
 /// parenthesized groups, single-quoted strings (an Enum element's variant
-/// names, a DateTime timezone), and backtick-quoted element names. Inside
-/// either quote form a backslash consumes the next byte (the server's lexer
-/// never lets `\` close a quote), and inside backticks a doubled backtick is
-/// the escaped-backtick form, not a close-then-reopen. Returns `None` on
-/// unbalanced parentheses or an unterminated quote, which only a malformed
-/// header can produce.
+/// names, a DateTime timezone), and backtick- or double-quoted element names.
+/// Inside any quote form a backslash consumes the next byte (the server's lexer
+/// never lets `\` close a quote), and inside backtick or double-quoted names a
+/// doubled quote is the escaped-quote form, not a close-then-reopen. Returns
+/// `None` on unbalanced parentheses or an unterminated quote, which only a
+/// malformed header can produce.
 fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
     let bytes = s.as_bytes();
     let mut parts = Vec::new();
@@ -1439,7 +1464,7 @@ fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
                 i += 1;
                 start = i;
             }
-            quote @ (b'\'' | b'`') => {
+            quote @ (b'\'' | b'`' | b'"') => {
                 i += 1;
                 loop {
                     let b = *bytes.get(i)?; // unterminated quote -> malformed
@@ -1453,8 +1478,8 @@ fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
                         }
                         i += 1;
                     } else if b == quote {
-                        if quote == b'`' && bytes.get(i) == Some(&b'`') {
-                            i += 1; // doubled backtick: escaped, stay inside
+                        if matches!(quote, b'`' | b'"') && bytes.get(i) == Some(&quote) {
+                            i += 1; // doubled identifier quote: escaped, stay inside
                         } else {
                             break;
                         }
@@ -1472,7 +1497,8 @@ fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
 
 /// Parse one tuple element, `part` already trimmed: either a bare type
 /// (`Int32`), a bare-identifier name then the type (`a Int32`), or a
-/// backtick-quoted name then the type (`` `a b` Int32 ``).
+/// backtick- or double-quoted name then the type (`` `a b` Int32 `` or
+/// `"a b" Int32`).
 ///
 /// Supported type names have no spaces outside parentheses or quotes. An
 /// ASCII identifier before the first space is a field name, including keywords
@@ -1483,10 +1509,10 @@ fn parse_tuple_element(
     mode: TypeParseMode<'_>,
 ) -> Option<(Option<String>, ChType)> {
     let bytes = part.as_bytes();
-    if bytes.first() == Some(&b'`') {
+    if let Some(&quote @ (b'`' | b'"')) = bytes.first() {
         let mut pos = 1usize;
-        let name = parse_back_quoted_name(bytes, &mut pos)?;
-        // `pos` sits just past the closing backtick, an ASCII boundary. The
+        let name = parse_quoted_name(bytes, &mut pos, quote)?;
+        // `pos` sits just past the closing quote, an ASCII boundary. The
         // rest, after the separating spaces, must be a parseable element type.
         let rest = part[pos..].trim_matches(' ');
         if rest.is_empty() {
@@ -1514,33 +1540,33 @@ fn parse_tuple_element(
     Some((None, ch_type))
 }
 
-/// Read a backtick-quoted tuple element name from `bytes` starting just after
-/// the opening backtick, advancing `pos` past the closing backtick.
+/// Read a backtick- or double-quoted identifier from `bytes` starting just
+/// after the opening `quote` (`b'`'` or `b'"'`), advancing `pos` past the
+/// closing `quote`.
 ///
 /// The server WRITES only `writeBackQuotedString`'s escapes (`\``, `\\`, and
 /// the C0 letter escapes; see `escape_back_quoted` in `crate::schema`), but its
-/// own READERS are more permissive, and this parser mirrors the reader side
-/// (confirmed at v26.6.1.1193-stable: `Lexer.cpp` `quotedString<'`'>`,
-/// `ReadHelpers.cpp` `readBackQuotedStringWithSQLStyle`, `ReadHelpers.h`
-/// `parseEscapeSequence`): a doubled backtick is one literal backtick, and a
-/// backslash escape accepts `\xAA` (the hex byte), `\N` (empty, nothing
-/// appended), the control escapes `\a \b \e \f \n \r \t \v \0`, and ANY other
-/// `\c` as the literal `c` with the backslash dropped. A lone backslash always
-/// consumes the following byte, so an escaped backtick never closes the name.
-/// Unterminated or truncated input returns `None` (-> `UnsupportedType`),
-/// never a panic. The decoded bytes must be valid UTF-8 (a `\xAA` escape can
-/// break that), or the name is rejected.
-fn parse_back_quoted_name(bytes: &[u8], pos: &mut usize) -> Option<String> {
+/// own READERS accept both backtick and double-quoted identifiers (confirmed at
+/// v26.6.1.1193-stable: `Lexer.cpp` `quotedString<quote>`, `ReadHelpers.cpp`
+/// `readBackQuotedStringWithSQLStyle`, `ReadHelpers.h` `parseEscapeSequence`):
+/// a doubled quote is one literal quote byte, and a backslash escape accepts
+/// `\xAA` (the hex byte), `\N` (empty, nothing appended), the control escapes
+/// `\a \b \e \f \n \r \t \v \0`, and ANY other `\c` as the literal `c` with
+/// the backslash dropped. A lone backslash always consumes the following byte,
+/// so an escaped quote never closes the name. Unterminated or truncated input
+/// returns `None` (-> `UnsupportedType`), never a panic. The decoded bytes must
+/// be valid UTF-8 (a `\xAA` escape can break that), or the name is rejected.
+fn parse_quoted_name(bytes: &[u8], pos: &mut usize, quote: u8) -> Option<String> {
     let mut name = Vec::new();
     loop {
         let b = *bytes.get(*pos)?;
         *pos += 1;
         match b {
-            b'`' => {
-                if bytes.get(*pos) == Some(&b'`') {
-                    // Doubled backtick: the SQL-style escaped form.
+            b if b == quote => {
+                if bytes.get(*pos) == Some(&quote) {
+                    // Doubled quote: the SQL-style escaped form.
                     *pos += 1;
-                    name.push(b'`');
+                    name.push(quote);
                 } else {
                     return String::from_utf8(name).ok();
                 }
