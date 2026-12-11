@@ -24,7 +24,7 @@ Review against that framing, not a Python client's.
 - `AGENTS.md` (the canonical instruction file, it wins on any conflict),
   `README.md` for the data model and scope, `CODEC_CONTRACT.md` for the
   definitive decoder output and encode input, and `COMPLETENESS.md` for the
-  decode-parity tracker and handoff state.
+  decode-parity tracker.
 - `.agents/server-map.md` before any wire-layout question, and `.server-ref` for
   the server tag this crate decodes against.
 - The project's vault folder `INDEX.md` under
@@ -98,8 +98,7 @@ a `file:line`, or a cited server source. "Looks fine" is not an answer.
 7. **Docs and changelog.** `CHANGELOG.md` under its unreleased section for any
    user-visible change. `CODEC_CONTRACT.md` updated for any new/changed type
    (wire payload, Arrow export, Rust buffer, server reference) and encode
-   coverage. `COMPLETENESS.md` item checked off and its handoff block updated
-   when the PR adds type support. `README.md` matches actual scope and behavior.
+   coverage. `COMPLETENESS.md` item checked off when the PR adds type support. `README.md` matches actual scope and behavior.
 8. **No slop.** Flag only what has a concrete cost, and name a simpler
    alternative:
    - abstractions, wrappers, traits, generics, or options nothing needs

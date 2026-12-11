@@ -72,21 +72,8 @@ thing:
    decoded blocks come out as soon as they complete, instead of buffering a
    whole response first.
 
-End-to-end throughput is mostly a property of the binding and transport, not
-this core, so benchmark numbers belong with the bindings. A few design
-characteristics are worth calling out because they shape what a binding can
-expect:
-
-- Streaming with overlapped decode is where end-to-end wins come from: the core
-  emits decoded blocks as they complete, while a client that buffers the whole
-  response (`wait_end_of_query=1`) waits for the last byte first. In a
-  decode-isolated comparison the server's `ArrowStream` still beats
-  Native -> Arrow, since the server already emits Arrow memory layout; the
-  advantage is pipeline overlap, not a faster transform.
-- Under heavy server-side compression the Arrow advantage can invert, bounded by
-  server compression throughput rather than client code. Native's smaller wire
-  size is an additional advantage over a real network that a localhost
-  comparison cannot show.
+End-to-end throughput depends mostly on the binding and transport, so
+benchmark numbers belong with the bindings.
 
 ---
 
@@ -118,12 +105,18 @@ src/batch.rs             ColBatch (one block) and ChunkedBatch (one result)
 src/bitmap.rs            bit-packed validity bitmaps, CH null map conversion
 src/native/protocol.rs   shared wire-protocol constants
 src/native/type_parser.rs  type-string parser + type-shape predicates
+src/native/type_binary.rs  binary type descriptors (DataTypesBinaryEncoding)
 src/native/varint.rs     ByteReader slice cursor + LEB128 varints
 src/native/decode/mod.rs block framing, header validation, per-type decode
 src/native/encode/mod.rs block framing + per-type Native encode (insert path)
 src/native/encode/validate.rs encode precondition validation
-src/native/stream_decoder.rs  push-based incremental decoding
+src/native/stream_decoder.rs  push-based incremental decoding, BlockScanner
+src/native/binary_value.rs  on-demand Dynamic/JSON shared-cell values
+src/native/aggregate_function.rs  AggregateFunction state codecs
+src/native/qbit.rs       QBit bit-plane transpose
+src/compression/         compression frames, CityHash128, LZ4, ZSTD
 src/ffi/mod.rs           Arrow C Data Interface export (schema/array/stream)
+crates/ch-tcp-proto/     sans-I/O native TCP protocol engine
 ```
 
 ### The data model
@@ -176,9 +169,8 @@ list.
 generic `io::Read`: no virtual calls, one bounds check per read, and
 `read_slice` can *borrow* a sub-slice of the input rather than copying through
 a temporary. Every read that can run off the end reports
-`io::ErrorKind::UnexpectedEof` and nothing else; that error kind is
-load-bearing, it is how the streaming layer distinguishes "need more bytes"
-from "corrupt data".
+`io::ErrorKind::UnexpectedEof` and nothing else. The streaming layer relies on
+that error kind to tell "need more bytes" from "corrupt data".
 
 **Block framing.** A Native block is: optional `BlockInfo` preamble, varint
 column count, varint row count, then per column: varint-prefixed name,
@@ -384,15 +376,16 @@ crate. The per-type encode contract is the "Encoding" section of
 
 ### Error handling
 
-`DecodeError` is the single decode error type: `Io` (with `UnexpectedEof`
-reserved for "need more bytes"), `UnsupportedType`,
-`UnsupportedSerialization`, `InvalidBlockInfo`, and `BlockSchemaMismatch`.
-Anything the decoder does not understand fails loudly and precisely; the worst
+`DecodeError` is the single decode error type. `Io` carries `UnexpectedEof`
+for "need more bytes". The other variants name what was wrong, for example
+`UnsupportedType`, `UnsupportedSerialization`, `UnsupportedProtocolRevision`,
+`InvalidBlockInfo`, `BlockSchemaMismatch`, per-type `Invalid*` variants, and
+`ResourceLimit`. Anything the decoder does not understand fails loudly and precisely; the worst
 failure mode for a wire decoder is a silently corrupt column, and the design
 consistently chooses an explicit error over a guess. Encode has its own
-`EncodeError` with two variants: `UnsupportedType` (a column type encode cannot
-yet write) and `InconsistentBatch` (a structurally invalid batch, caught during
-pre-write validation), so a bad batch fails cleanly instead of emitting partial
+`EncodeError` with three variants: `UnsupportedType` (a column type encode
+cannot write), `UnsupportedProtocolRevision`, and `InconsistentBatch` (a
+structurally invalid batch, caught during pre-write validation), so a bad batch fails cleanly instead of emitting partial
 or corrupt bytes.
 
 ### Testing strategy
@@ -421,8 +414,8 @@ states, and `LowCardinality(T)` for the allowed inner types, plus `Nullable(T)`
 over the supported inner types. The "Supported types" list in `README.md` is the
 current enumeration, and `CODEC_CONTRACT.md` is the per-type contract. Decode and
 encode are at type parity across all of this: whole-buffer and streaming decode,
-Arrow C Data export, and encode back to Native block bytes for the HTTP `INSERT`
-path. The `compression` module reads LZ4/ZSTD/NONE frames and writes LZ4 frames;
+Arrow C Data export, and encode back to Native block bytes for `INSERT` over
+HTTP or TCP. The `compression` module reads LZ4/ZSTD/NONE frames and writes LZ4 frames;
 the sans-I/O TCP engine in the sibling `ch-tcp-proto` crate covers the
 handshake, Ping, SELECT and INSERT with optional compression at revision 54460.
 Cancellation over TCP remains future work.

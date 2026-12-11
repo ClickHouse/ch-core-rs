@@ -228,8 +228,10 @@ pub(crate) fn render_value(
             return render_value(out, inner, col, row, mode, ctx);
         }
         T::LowCardinality(inner) => {
+            // A binary-encoded value (Dynamic shared variant) is the plain
+            // inner column.
             let Column::Dictionary(dict) = col else {
-                return Err(mismatch(ty, col));
+                return render_value(out, inner, col, row, mode, ctx);
             };
             if dict.validity.as_ref().is_some_and(|v| !v.is_valid(row)) {
                 write_null(out, mode);
@@ -712,6 +714,7 @@ fn write_json_value(
                 usize::try_from(*at(&dict.indices, row, ty)?).map_err(|_| out_of_range(ty, row))?;
             write_json_value(out, inner.inner(), &dict.values, index, ctx)
         }
+        (T::LowCardinality(inner), _) => write_json_value(out, inner, col, row, ctx),
         (T::Nothing, _) => {
             out.extend_from_slice(b"null");
             Ok(())
@@ -1564,6 +1567,26 @@ mod tests {
             (0..3).map(|r| render(&ty, &col, r)).collect::<Vec<_>>(),
             ["v", "\\N", "v"]
         );
+
+        // A binary-encoded LowCardinality value is the plain inner column.
+        let col = Column::Utf8(strings(&[b"a"]));
+        let ty = ChType::LowCardinality(Box::new(ChType::String));
+        assert_eq!(render(&ty, &col, 0), "a");
+        let mut c = strings(&[b"v", b""]);
+        c.validity = Some(nulls(&[0, 1]));
+        let col = Column::Utf8(c);
+        let ty = ChType::LowCardinality(Box::new(nullable(ChType::String)));
+        assert_eq!(
+            (0..2).map(|r| render(&ty, &col, r)).collect::<Vec<_>>(),
+            ["v", "\\N"]
+        );
+        let json = |r| {
+            let mut out = Vec::new();
+            write_json_value(&mut out, &ty, &col, r, &Context::default()).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(json(0), "\"v\"");
+        assert_eq!(json(1), "null");
     }
 
     #[test]

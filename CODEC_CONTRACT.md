@@ -2874,9 +2874,9 @@ V1/V2, and the shared-offset run is well formed.
 `TYPE_JSON_SERIALIZATION_VERSION` byte (must be 0), a VarUInt `max_dynamic_paths`,
 a RAW u8 `max_dynamic_types`, then the typed-path list (VarUInt count, each a
 StringBinary path then a nested descriptor), the `SKIP`-path list, and the
-`SKIP REGEXP` list. The lists may arrive in arbitrary order and are canonicalized
-on read (sorted typed paths, sorted skip sets), so the reconstructed
-`ChType::Json` matches the textual-header form. The bounds above and a nonzero
+`SKIP REGEXP` list. Typed paths and `SKIP` paths may arrive in any order and
+are sorted on read. `SKIP REGEXP` entries keep their wire order and
+duplicates. The bounds above and a nonzero
 version byte are rejected before any payload decode. The
 `decode_*_binary_types` / `encode_*_binary_types` APIs select this out-of-band
 form.
@@ -2934,8 +2934,10 @@ revision-0 read path in `NativeFormat.cpp` in `src/Processors/Formats/Impl/`.
 - `encode_block_binary_types` and `encode_chunked_binary_types` are the same
   operations with outer headers and Dynamic tables written as binary data-type
   descriptors. Decode exposes the matching `decode_*_binary_types` functions.
-- `EncodeOptions { protocol_revision: u64 }` is the only knob, the mirror of
-  `DecodeOptions.protocol_revision`. See "Encode framing" below.
+- `EncodeOptions` has two fields. `protocol_revision: u64` mirrors
+  `DecodeOptions.protocol_revision`, see "Encode framing" below.
+  `flattened_dynamic: bool` picks the layout for a Dynamic column without a
+  SharedVariant child, see the Dynamic encode section.
 
 ### Trust and error model
 
@@ -2947,8 +2949,10 @@ have public fields and only debug-assert their invariants (`ColBatch::new`,
 can hand encode a release-mode-inconsistent batch. Encode therefore validates
 fully in release, and it does so before writing any bytes.
 
-`EncodeError` has two variants:
+`EncodeError` has three variants:
 
+- `UnsupportedProtocolRevision { revision, max_supported }`: the requested
+  revision is above `DBMS_TCP_PROTOCOL_VERSION`.
 - `UnsupportedType { column, ch_type }`: a column whose type encode cannot yet
   write (see coverage below), or a `LowCardinality` inner outside the allowlist.
 - `InconsistentBatch { detail }`: a structurally invalid batch. Every
@@ -3031,7 +3035,7 @@ the marker byte (when the revision calls for it), and the column body.
 `encode_chunked` writes one Native block per chunk and no terminating empty
 block: for HTTP the concatenated blocks are the whole request body and the
 server stops at EOF. The native TCP protocol needs an explicit empty-block
-terminator; that path is outside the current encode scope.
+terminator, which `ch-tcp-proto` sends from `finish_insert`.
 
 ### Input preconditions
 
@@ -3348,7 +3352,7 @@ Decoding such a column fails with `DecodeError::UnsupportedType { column,
 type_name }` rather than producing a wrong or partial column. There is no silent
 fallback. A consumer can treat an unsupported type as a hard decode error.
 
-Not yet supported, tracked as planned phases in `src/schema.rs`:
+Not yet supported:
 
 - `AggregateFunction(...)` state serializers other than exact `count`, canonical
   `nothingUInt64` and `nothingNull`, and base `sum` over the listed plain or

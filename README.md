@@ -1,28 +1,21 @@
 # ch-core-rs
 
-A shared Rust core for the ClickHouse `FORMAT Native` wire format: it decodes
-Native bytes into typed, Arrow-compatible columnar buffers, and encodes those
-buffers back to Native bytes for `INSERT`.
-The codec is implemented once here. Each language client wraps it with a thin
-binding.
+A shared Rust core for the ClickHouse `FORMAT Native` wire format. It decodes
+Native bytes into typed, Arrow-compatible columnar buffers and encodes those
+buffers back to Native bytes for `INSERT`. Each language client wraps it with
+a thin binding.
 
-Every ClickHouse client reimplements the same work today: type string parsing,
-Native block decoding, null maps, and the long tail of types. Each client
-redoes that work on every server release. This crate does it once. A
-wire-format bug produces silently corrupt columns, so one audited decoder
-beats one per client. The result is a single implementation that is correct,
-maintained in one place, and built for zero-copy, streaming delivery into
-native containers.
+The workspace also has [`ch-tcp-proto`](crates/ch-tcp-proto/README.md), a
+sans-I/O engine for the ClickHouse native TCP protocol built on this codec.
 
 ```
 ClickHouse server
       |
-      |  FORMAT Native bytes
+      |  FORMAT Native bytes (HTTP, or TCP via ch-tcp-proto)
       v
 +---------------------------+
-|        ch-core-rs         |  shared codec
-|  type parsing, block      |  decode happens once, here
-|  decode, columnar buffers |
+|        ch-core-rs         |  type parsing, block decode and encode,
+|                           |  columnar buffers, compression frames
 +---------------------------+
       |
       |  typed buffers: Vec<i64>, offsets + data, packed bitmaps
@@ -33,43 +26,30 @@ ClickHouse server
   NumPy / Arrow capsule (Python), TypedArray (JS), ...
 ```
 
-The diagram shows the decode (read) path. The same columnar buffers also encode
-back to `FORMAT Native` bytes for the `INSERT` path.
+## Why
 
-## Division of labor
+Every ClickHouse client reimplements type parsing, Native block decoding, null
+maps, and the long tail of types, and redoes it on every server release. A
+wire-format bug produces silently corrupt columns, so one audited codec beats
+one per client.
 
-The core owns binary decoding and encoding, the ClickHouse logical type model,
-and the shared Arrow-compatible buffer layout.
+- **Type fidelity.** The type model keeps ClickHouse semantics that host or
+  Arrow types can blur, such as `DateTime64` precision and timezone,
+  `FixedString` width, and exact integer width.
+- **Zero-copy.** Buffers follow Arrow layout, so they export through the Arrow
+  C Data and C Stream interfaces without copying, or map directly onto native
+  containers.
+- **Streaming.** The decoder takes transport chunks as they arrive and emits
+  each block as it completes.
 
-Bindings live in the client repos and own everything runtime-specific: Python
-`int` versus JavaScript `BigInt`, null handling, stream and backpressure
-integration, and the public client API. Bindings are thin adapters over
-buffers the core has already filled.
-
-Implement a ClickHouse type once in the core and every client gets it. The
-buffers follow Arrow layout conventions, so results can export zero-copy through
-the Arrow C Data or C Stream interfaces in runtimes that can import those
-interfaces in-process.
-
-## Why this exists
-
-1. One correct implementation, not N. Wire decoding is the highest-risk code
-   in a client, and today it is duplicated in every language.
-2. ClickHouse type fidelity. The core's type model preserves ClickHouse
-   semantics that host or Arrow types can blur, such as `DateTime64` precision
-   and timezone, `FixedString` width, and exact signed/unsigned integer width.
-   Presentation policy stays in the bindings.
-3. Speed. Decoding once in Rust, with zero-copy delivery into native containers
-   and no per-cell work, is built to be fast. End-to-end speed also depends on
-   the binding and transport, so the measured numbers stay a binding concern.
-4. Streaming. The decoder accepts transport byte chunks as they arrive and emits
-   decoded column chunks as each block completes. Decode overlaps the network
-   instead of waiting for the full response.
+The core owns binary decode and encode, the type model, and the buffer layout.
+Bindings own everything runtime-specific: host scalar types, null handling,
+backpressure, and the public client API.
 
 ## How it works
 
-The decoder reads `FORMAT Native` bytes, from a complete buffer or
-incrementally from streamed chunks, and produces:
+The decoder reads Native bytes from a complete buffer or from streamed chunks
+and produces:
 
 ```text
 ChunkedBatch
@@ -78,12 +58,10 @@ ChunkedBatch
     columns: Vec<Column>      typed values / offsets / data / bitmaps
 ```
 
-Non-empty Native blocks remain separate chunks. Zero-row blocks contribute the
-schema but are dropped from `chunks`. This avoids merging and repacking buffers
-and maps directly onto Arrow record batches. Buffer layouts follow Arrow
-conventions throughout: fixed-width columns are one contiguous typed buffer,
-strings are offsets plus a data buffer, booleans and validity are bit-packed
-bitmaps.
+Blocks are never merged, so chunks map directly onto Arrow record batches.
+Zero-row blocks contribute the schema but are dropped from `chunks`.
+Fixed-width columns are one contiguous buffer, strings are offsets plus data,
+and booleans and validity are bit-packed bitmaps.
 
 Streaming uses a push API:
 
@@ -92,148 +70,117 @@ StreamDecoder::feed(bytes) -> complete decoded blocks
 StreamDecoder::finish()    -> final blocks or truncated-stream error
 ```
 
-The streaming decoder retains incomplete trailing bytes between calls and
-emits complete `ColBatch` values as soon as enough data has arrived.
-Transport-level backpressure stays a binding or client responsibility.
+See `ARCHITECTURE.md` for the internals and `CODEC_CONTRACT.md` for the
+per-type contract in both directions.
 
-`ARCHITECTURE.md` covers the decode path, streaming machinery, and the Arrow
-C Data export in detail. `CODEC_CONTRACT.md` is the definitive per-type
-contract for both directions: wire payload, decoded buffers, and Arrow export
-for every supported type, plus the encode-side contract (preconditions, choices,
-and round-trip guarantees) for turning those buffers back into Native bytes.
-
-## Current scope
+## Scope
 
 Implemented:
 
-- Decode ClickHouse Native blocks from a complete byte buffer.
-- Incrementally decode Native blocks from streamed byte chunks.
-- Preserve ClickHouse blocks as separate columnar chunks.
-- Store primitive values, strings, booleans, temporal values, and nullability
-  in Arrow-compatible layouts.
-- Export decoded chunks as an Arrow C Data stream.
-- Malformed-input hardening: untrusted wire bytes return errors, never panic.
-- Encode every supported column back to Native block bytes for `INSERT`
-  (`native::encode`); accepted by a live server over HTTP.
-- Decode ClickHouse compression frames with LZ4, ZSTD, or NONE and verify
-  CityHash128 1.0.2 checksums. Encode LZ4 frames for inserts. LZ4 is
-  hand-written; CityHash128 uses `cityhash-rs` and ZSTD uses the `zstd` crate,
-  which builds libzstd from C source, so a C compiler is needed to build.
+- Whole-buffer and streaming decode of Native blocks.
+- Encode of every decoded type back to Native blocks for `INSERT`, accepted by
+  a live server over HTTP and TCP.
+- Arrow C Data stream export.
+- Compression frames: decode LZ4, ZSTD, and NONE, encode LZ4, verify
+  CityHash128 checksums.
+- Malformed input returns errors, never panics.
+- `ch-tcp-proto`: handshake, Ping, SELECT, and INSERT, with optional
+  compression, at protocol revision 54460.
 
-Not implemented yet:
+Not implemented:
 
-- Query cancellation over TCP.
-- Language-specific materialization policy (bindings own this, by design).
+- Sparse and replicated column serialization.
+- TCP query cancellation and external tables.
+- Language-specific materialization. Bindings own this by design.
 
 ## Supported types
 
 - `Bool`
-- `Int8`, `Int16`, `Int32`, `Int64`
-- `UInt8`, `UInt16`, `UInt32`, `UInt64`
+- `Int8`, `Int16`, `Int32`, `Int64`, `Int128`, `Int256`
+- `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `UInt256`
 - `Float32`, `Float64`, `BFloat16`
 - `QBit(BFloat16|Float32|Float64, N)`
-- `Nothing`
-- `String`
-- `FixedString(N)`
-- `Date`, `Date32`, `DateTime`, `DateTime64(P[, tz])`, `Time`, `Time64(P)`
-- `IntervalYear`, `IntervalQuarter`, `IntervalMonth`, `IntervalWeek`,
-  `IntervalDay`, `IntervalHour`, `IntervalMinute`, `IntervalSecond`,
-  `IntervalMillisecond`, `IntervalMicrosecond`, `IntervalNanosecond`
-- `Nullable(T)` where `T` is one of the supported inner types
 - `Decimal(P, S)`
+- `String`, `FixedString(N)`
+- `Date`, `Date32`, `DateTime`, `DateTime64(P[, tz])`, `Time`, `Time64(P)`
+- `IntervalYear` through `IntervalNanosecond`
 - `UUID`, `IPv4`, `IPv6`
 - `Enum8(...)`, `Enum16(...)`
-- `Int128`, `UInt128`, `Int256`, `UInt256`
-- `Array(T)`, `Tuple(T1, ...)`, `Map(K, V)`, `Variant(T1, ...)`, and `Dynamic`
-- `JSON`, `SimpleAggregateFunction(func, T)`, the seven geo aliases, `Geometry`,
-  and `Nested(...)`
-- Exact `AggregateFunction` state codecs for `count`, canonical
-  `nothingUInt64` and `nothingNull`, and base `sum` over plain or Nullable
-  numeric and Enum arguments
-- `LowCardinality(T)` for the allowed inner types above, excluding server-forbidden
-  combinations such as `Nothing`, `Decimal`, `DateTime64`, `Time64`, and `Enum`
+- `Nothing`
+- `Nullable(T)`
+- `LowCardinality(T)`, except server-forbidden inner types such as `Nothing`,
+  `Decimal`, `DateTime64`, `Time64`, and `Enum`
+- `Array(T)`, `Tuple(T1, ...)`, `Map(K, V)`, `Nested(...)`
+- `Variant(T1, ...)`, `Dynamic`, `JSON`
+- `Geometry` and the seven geo aliases
+- `SimpleAggregateFunction(func, T)`
+- `AggregateFunction` states for `count`, `nothingUInt64`, `nothingNull`, and
+  `sum` over plain or Nullable numeric and Enum arguments
 
-Unsupported types raise a decode error rather than guessing.
+Unsupported types return an error rather than a guess. `COMPLETENESS.md`
+tracks per-type status.
 
 ## Roadmap
 
 In rough priority order:
 
-1. Sparse and replicated column serialization.
+1. Sparse and replicated column serialization, needed before the TCP engine
+   revision can go above 54464.
 2. Per-runtime zero-copy adapters: JS `TypedArray` over an external
-   `ArrayBuffer`, NumPy export that does not route through Arrow.
-3. Insert-path completion: a streaming/sink encode API. Type parity is kept as
-   each decoder type lands.
-4. Native TCP protocol engine, the rest of it: cancellation. The handshake,
-   Ping, SELECT and INSERT with optional compression at revision 54460 ship
-   in `ch-tcp-proto`.
+   `ArrayBuffer`, NumPy export that does not go through Arrow.
+3. A streaming encode API for inserts.
+4. TCP query cancellation.
 
-## Consuming
+## Using the crate
 
-Bindings live in the language client repos and depend on this crate.
-See `INTEGRATING.md` for guidance aimed at downstream client maintainers.
+Bindings live in the language client repos. `INTEGRATING.md` is the guide for
+client maintainers.
 
-The canonical way to depend on the crate is a git dependency pinned to a
-release tag:
+Depend on a release tag:
 
 ```toml
 [dependencies]
-ch-core-rs = { git = "https://github.com/ClickHouse/ch-core-rs.git", tag = "v0.1.0" }
+ch-core-rs = { git = "https://github.com/ClickHouse/ch-core-rs.git", tag = "v0.3.6" }
 ```
 
-Releases are semver git tags. Before 1.0, breaking changes increment the minor
-version and patch releases remain backward compatible. Every release is
-documented in `CHANGELOG.md`. The crate is not published to crates.io by design,
-so pin the tag directly. The MSRV (`rust-version = 1.81`) is enforced for git
-dependencies too, so a consuming crate must build on Rust 1.81 or newer.
-On Rust 1.81, a fresh lockfile picks jobserver 0.1.35, which needs Rust 1.85.
-Pin it back once with `cargo update -p jobserver --precise 0.1.34`.
+The crate is not on crates.io by design. Releases are semver tags. Before 1.0,
+breaking changes bump the minor version. `CHANGELOG.md` records every release.
 
-For development you can point at a local checkout or pin an exact commit:
+The MSRV is Rust 1.81 and applies to consumers too. On 1.81 a fresh lockfile
+picks jobserver 0.1.35, which needs 1.85. Pin it back with
+`cargo update -p jobserver --precise 0.1.34`. The `zstd` dependency builds
+libzstd from C source, so a C compiler is needed.
 
-```toml
-[dependencies]
-# Local checkout.
-ch-core-rs = { path = "/path/to/ch-core-rs" }
+For development, use a path dependency, a `rev = "<commit>"` pin, or a
+`[patch]` in `.cargo/config.toml`.
 
-# Exact commit, for bisecting or tracking an unreleased fix.
-ch-core-rs = { git = "https://github.com/ClickHouse/ch-core-rs.git", rev = "<commit>" }
-```
+Entry points:
 
-Use a local `[patch]` in `.cargo/config.toml` to override a pinned git
-dependency with a local checkout during development.
-
-Decode a complete buffer with `native::decode::decode_all_bytes`, or stream
-with `native::stream_decoder::StreamDecoder`. Encode a batch back to Native
-block bytes for `INSERT` with `native::encode::encode_block` or
-`native::encode::encode_chunked` (every type the crate decodes it also encodes;
-`COMPLETENESS.md` is the per-type tracker). Server output configured with
-`output_format_native_encode_types_in_binary_format=1` uses the explicit
-`decode_*_binary_types` entry points. Bytes from `encode_*_binary_types` require
-`input_format_native_decode_types_in_binary_format=1` on the receiving INSERT.
-
-Dynamic shared cells and JSON shared-data values stay as binary blobs during
-bulk decode. Use `native::binary_value::read_binary_type_prefix` and
-`decode_binary_value` to decode a cell on demand, including JSON inside
-containers and Dynamic values such as `Array(Dynamic)`. The corresponding
-writers build cells for encoding.
+- Decode: `native::decode::decode_all_bytes`, or
+  `native::stream_decoder::StreamDecoder` for streams.
+- Encode: `native::encode::encode_block` and `encode_chunked`.
+- Binary type headers: if the server sets
+  `output_format_native_encode_types_in_binary_format=1`, use the
+  `decode_*_binary_types` functions. Bytes from `encode_*_binary_types` need
+  `input_format_native_decode_types_in_binary_format=1` on the INSERT.
+- Dynamic shared cells and JSON shared-data values stay binary during bulk
+  decode. Decode one on demand with
+  `native::binary_value::read_binary_type_prefix` and `decode_binary_value`.
+  The matching writers build cells for encode.
+- TCP: see the [`ch-tcp-proto` README](crates/ch-tcp-proto/README.md) for the
+  driver loop and tested examples.
 
 ## Repo layout
 
-The root package remains `ch-core-rs`. The workspace also contains
-[`ch-tcp-proto`](crates/ch-tcp-proto/README.md), a sans-I/O TCP protocol engine.
-Its current scope is the revision-54460 handshake, Ping/Pong, SELECT and INSERT
-with optional compression, Native byte output
-and query metadata events.
-The engine depends on core.
-
-- `src/schema.rs` - ClickHouse logical type model.
-- `src/column.rs` - Arrow-compatible physical column buffers.
-- `src/batch.rs` - `ColBatch` and `ChunkedBatch` result model.
-- `src/bitmap.rs` - validity bitmap conversion and storage.
-- `src/native/` - Native-format varints, block decode, stream decode, and block encode.
-- `src/compression/` - ClickHouse compression frames, CityHash128, LZ4, and ZSTD.
-- `src/ffi/mod.rs` - Arrow C Data Interface export.
+- `src/schema.rs`: ClickHouse logical type model.
+- `src/column.rs`: Arrow-compatible column buffers.
+- `src/batch.rs`: `ColBatch` and `ChunkedBatch`.
+- `src/bitmap.rs`: validity bitmaps.
+- `src/native/`: type parsing, block decode, stream decode, block encode,
+  on-demand binary values.
+- `src/compression/`: compression frames, CityHash128, LZ4, ZSTD.
+- `src/ffi/mod.rs`: Arrow C Data Interface export.
+- `crates/ch-tcp-proto/`: the TCP protocol engine.
 
 ## Testing
 
@@ -241,33 +188,19 @@ The engine depends on core.
 cargo test
 ```
 
-The default workspace members include both crates, so this command tests both.
+This tests both workspace crates. Tests use synthesized wire bytes plus
+committed captures from a live server, so CI needs no server.
 
-Decode logic is tested two ways: synthesized wire bytes in unit tests, and
-committed `FORMAT Native` fixture bytes captured from a live ClickHouse server
-in `tests/integration.rs`, so CI does not need a server. Refresh fixtures
-with:
-
-```sh
-scripts/gen_fixtures.sh
-```
-
-The script follows the `clickhouse-connect` local test convention:
-`CLICKHOUSE_CONNECT_TEST_HOST`, `CLICKHOUSE_CONNECT_TEST_PORT`,
-`CLICKHOUSE_CONNECT_TEST_USER`, and `CLICKHOUSE_CONNECT_TEST_PASSWORD`,
-defaulting to `localhost:8123` as `default` with no password. When
-`.server-ref` is moved or server framing behavior is being reconciled,
-regenerate the fixtures and update `tests/fixtures/README.md` with the capture
-version and first-byte hexdumps.
+Refresh the HTTP Native fixtures with `scripts/gen_fixtures.sh`. It reads
+`CLICKHOUSE_CONNECT_TEST_HOST`, `_PORT`, `_USER`, and `_PASSWORD`, defaulting
+to `localhost:8123` as `default` with no password. The TCP captures come from
+the `scripts/gen_tcp_*.py` scripts. After moving `.server-ref`, regenerate
+the fixtures and update `tests/fixtures/README.md` with the capture version.
 
 ## Status
 
-A working core under active development. The API is not yet stable. Decode and
-encode are at type parity, both verified against a live ClickHouse server. Not
-yet implemented: TCP cancellation; a
-streaming/sink encode API is future work. Releases are tagged and semver'd, each
-recorded in `CHANGELOG.md`. `ARCHITECTURE.md` describes how the pieces fit
-together.
+Under active development. The API is not stable yet. Decode and encode are at
+type parity and verified against a live server.
 
 ## License
 
