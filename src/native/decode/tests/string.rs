@@ -101,6 +101,122 @@ fn test_decode_nullable_string_roundtrip() {
 }
 
 #[test]
+fn decode_large_string_column() {
+    let long = "wide".repeat(256);
+    let wide = ["", long.as_str(), "user_1", long.as_str()].repeat(2048);
+    for prefix in [&[][..], &[""; 8][..]] {
+        let values = [prefix, &wide].concat();
+        let data = BlockBuilder::new()
+            .header(1, values.len())
+            .column_header("s", "String")
+            .string_data(&values)
+            .build();
+
+        let batch = decode_next_block(&mut ByteReader::new(&data), &DecodeOptions::default())
+            .unwrap()
+            .unwrap();
+        let Column::Utf8(column) = batch.column(0) else {
+            panic!("expected Utf8");
+        };
+        assert_eq!(column.len(), values.len());
+        assert_eq!(column.data.len(), (2 * long.len() + 6) * 2048);
+        assert!(column.data.capacity() - column.data.len() < 64);
+        for (row, value) in values.iter().enumerate() {
+            assert_eq!(column.value(row), value.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn decode_string_columns_without_payload_bytes() {
+    for rows in [0, 8192] {
+        let data = BlockBuilder::new()
+            .header(1, rows)
+            .column_header("s", "String")
+            .string_data(&vec![""; rows])
+            .build();
+
+        let batch = decode_next_block(&mut ByteReader::new(&data), &DecodeOptions::default())
+            .unwrap()
+            .unwrap();
+        let Column::Utf8(column) = batch.column(0) else {
+            panic!("expected Utf8");
+        };
+        assert_eq!(column.offsets, vec![0; rows + 1]);
+        assert!(column.data.is_empty());
+    }
+}
+
+#[test]
+fn truncated_string_prefix_and_payload_report_unexpected_eof() {
+    use crate::native::stream_decoder::StreamDecoder;
+
+    let first = "x".repeat(64);
+    let wide = "wide".repeat(1 << 18);
+    let value = "x".repeat(1024);
+    // The extra first value triggers lookahead before the truncated value.
+    for leading in [&[wide.as_str()][..], &[first.as_str(), wide.as_str()][..]] {
+        let mut block = BlockBuilder::new()
+            .header(1, leading.len() + 1)
+            .column_header("s", "String")
+            .string_data(leading);
+        let body_start = block.buf.len();
+        // A non-minimal varint encoding of 1024 still decodes.
+        block = block.raw_bytes(&[0x80, 0x88, 0]);
+        let data = block.raw_bytes(value.as_bytes()).build();
+
+        for cut in [body_start + 1, body_start + 3 + 512] {
+            let decode = decode_next_block(
+                &mut ByteReader::new(&data[..cut]),
+                &DecodeOptions::default(),
+            );
+            assert!(
+                matches!(decode, Err(DecodeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+            );
+
+            let mut stream = StreamDecoder::new(DecodeOptions::default());
+            assert!(stream.feed(&data[..cut]).unwrap().is_empty());
+            assert!(
+                matches!(stream.finish(), Err(DecodeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+            );
+
+            let mut stream = StreamDecoder::new(DecodeOptions::default());
+            assert!(stream.feed(&data[..cut]).unwrap().is_empty());
+            let batches = stream.feed(&data[cut..]).unwrap();
+            let Column::Utf8(column) = batches[0].column(0) else {
+                panic!("expected Utf8");
+            };
+            assert_eq!(column.len(), leading.len() + 1);
+            for (row, entry) in leading.iter().enumerate() {
+                assert_eq!(column.value(row), entry.as_bytes());
+            }
+            assert_eq!(column.value(leading.len()), value.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn string_lookahead_rejects_i32_offset_overflow() {
+    let wide = "x".repeat(64);
+    let padding = vec![0; 1 << 20];
+    let block = BlockBuilder::new()
+        .string_data(&[&wide])
+        .raw_bytes(&[0x80, 0x80, 0x80, 0x80, 0x08])
+        .raw_bytes(&padding)
+        .build();
+
+    let mut reader = ByteReader::new(&block);
+    let error = decode_string_data(&mut reader, 2).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "String column chunk exceeds 2 GiB (i32 offset overflow)"
+    );
+    // The lookahead found the error before the copy loop reached the prefix.
+    assert_eq!(reader.position(), 1 + wide.len());
+}
+
+#[test]
 fn test_fixed_string_zero_width_rejected() {
     // FixedString(0) is not a valid ClickHouse type and cannot be
     // represented in the width * num_rows buffer, so it parses to None and

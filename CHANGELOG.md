@@ -7,6 +7,11 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- Reserve the final size of wide String data before growing its buffer during
+  Native decode.
+- `ch-tcp-proto`: Use the previous Data block's length to reduce allocation
+  and copying during plain and compressed TCP reads.
+
 ## v0.3.6
 
 - Render `JSON(SKIP skip)` with a bare path, matching ClickHouse's Variant

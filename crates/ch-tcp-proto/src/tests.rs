@@ -1330,12 +1330,132 @@ fn compressed_plaintext_capacity_stays_within_block_limit() {
     assert!(decoded.capacity() <= limit);
 }
 
+#[test]
+fn data_block_capacity_tracks_growing_and_shrinking_blocks() {
+    use ch_core_rs::column::Column;
+    use ch_core_rs::native::decode::decode_next_block;
+    use ch_core_rs::native::varint::ByteReader;
+
+    const MIB: usize = 1 << 20;
+    let limit = 5 * MIB;
+    for (compressed, zstd) in [(false, false), (true, false), (true, true)] {
+        let mut engine = ready_engine()
+            .with_max_block_bytes(limit)
+            .with_compression(compressed);
+        engine.query(Query::new("SELECT s")).unwrap();
+
+        let sizes = [
+            3 * MIB,
+            3 * MIB,
+            3 * MIB + 4096,
+            4 * MIB,
+            limit - 64,
+            1024,
+            1024,
+        ];
+        let mut response = Vec::new();
+        let mut small_block_splits = Vec::new();
+        for size in sizes {
+            let block = framed_string_block(size);
+            let packet = if compressed {
+                let frames: Vec<_> = block.chunks(MIB / 2).collect();
+                // Split small blocks too, so the hint can apply after the first frame.
+                let frames = if frames.len() == 1 {
+                    let (first, last) = block.split_at(block.len() / 2);
+                    vec![first, last]
+                } else {
+                    frames
+                };
+                if zstd {
+                    let mut packet = vec![SERVER_PACKET_DATA as u8, 0];
+                    for frame in frames {
+                        let payload = zstd::bulk::compress(frame, 1).unwrap();
+                        packet.extend_from_slice(&test_frame(0x90, frame.len(), &payload));
+                    }
+                    packet
+                } else {
+                    compressed_packet(SERVER_PACKET_DATA, &frames)
+                }
+            } else {
+                data_packet(&block)
+            };
+            if size == 1024 {
+                small_block_splits.push(response.len() + packet.len() / 2);
+            }
+            response.extend_from_slice(&packet);
+        }
+        response.push(SERVER_PACKET_END_OF_STREAM as u8);
+
+        let mut row = 0;
+        let mut finished = false;
+        let read_size = if compressed { 251 } else { MIB / 4 };
+        let mut start = 0;
+        let feeds = small_block_splits
+            .into_iter()
+            .chain([response.len()])
+            .flat_map(|end| {
+                let range = &response[start..end];
+                start = end;
+                range.chunks(read_size)
+            });
+        for feed in feeds {
+            engine.feed(feed).unwrap();
+            while let Some(event) = engine.poll_event() {
+                match event {
+                    Event::Data(native) => {
+                        let size = sizes[row];
+                        // Requested capacity stays within the configured block cap.
+                        assert!(native.capacity() <= limit);
+                        // Completed blocks keep at most the allowed slack after growth.
+                        assert!(native.capacity() - native.len() <= (native.len() / 8).max(MIB));
+                        if row == 1 {
+                            // A steady block retains only its length plus rounding slack.
+                            assert!(native.capacity() - native.len() < 64);
+                        }
+                        if row == 5 {
+                            // A small block releases the near-limit reservation.
+                            assert!(native.capacity() - native.len() < 64);
+                        }
+                        if row == 6 {
+                            // The second small block also retains small capacity.
+                            assert!(native.capacity() < 2 * native.len());
+                        }
+                        let mut reader = ByteReader::new(&native);
+                        let batch =
+                            decode_next_block(&mut reader, &decode_options(ENGINE_REVISION))
+                                .unwrap()
+                                .unwrap();
+                        let Column::Utf8(column) = batch.column(0) else {
+                            panic!("expected Utf8");
+                        };
+                        assert_eq!(column.len(), 1);
+                        assert_eq!(column.value(0).len(), size);
+                        assert!(column.value(0).iter().all(|&b| b == b'x'));
+                        assert_eq!(reader.remaining(), 0);
+                        row += 1;
+                    }
+                    Event::EndOfStream => finished = true,
+                    _ => panic!("unexpected event"),
+                }
+            }
+        }
+        assert_eq!(row, sizes.len());
+        assert!(finished);
+        engine.query(Query::new("SELECT s")).unwrap();
+        assert_eq!(engine.last_data_block_len, 0);
+    }
+}
+
 /// One NONE compression frame carrying `plaintext`.
 fn none_frame(plaintext: &[u8]) -> Vec<u8> {
-    let mut header = vec![0x02];
-    header.extend_from_slice(&(9 + plaintext.len() as u32).to_le_bytes());
-    header.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
-    header.extend_from_slice(plaintext);
+    test_frame(0x02, plaintext.len(), plaintext)
+}
+
+fn test_frame(codec: u8, plaintext_len: usize, payload: &[u8]) -> Vec<u8> {
+    let mut header = vec![codec];
+    header.extend_from_slice(&(9 + payload.len() as u32).to_le_bytes());
+    header.extend_from_slice(&(plaintext_len as u32).to_le_bytes());
+    header.extend_from_slice(payload);
     let hash = cityhash_rs::cityhash_102_128(&header);
     let mut frame = Vec::with_capacity(16 + header.len());
     frame.extend_from_slice(&((hash >> 64) as u64).to_le_bytes());
@@ -1377,6 +1497,7 @@ fn compressed_impossible_claim_fails_before_reserving() {
         ENGINE_REVISION,
         DEFAULT_MAX_BLOCK_BYTES,
         true,
+        0,
     );
     assert!(matches!(progress.step(&[0]), Ok((1, None))));
     assert!(matches!(

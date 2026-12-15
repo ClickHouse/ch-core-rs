@@ -473,31 +473,25 @@ fn decode_bool_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<Bool
     Ok(BoolColumn::from_wire_bytes(wire_bytes))
 }
 
+const LARGE_STRING_DATA_BYTES: usize = 1 << 20;
+const WIDE_STRING_VALUE_BYTES: usize = 64;
+
 /// Decode a String column into Arrow offsets plus a single data buffer.
 ///
 /// Each value is a varint length followed by that many raw bytes (server
 /// `SerializationString::deserializeBinaryBulk`, confirmed at v26.6.1.1193-stable).
-/// Each value's bytes are borrowed from the input as a sub-slice and appended to
-/// `data` with one `extend_from_slice`: one copy per string, zero per-row heap
-/// allocations.
+/// When a wide value needs more capacity and sufficient input remains, a
+/// lookahead walk checks lengths and sizes the remaining String data before
+/// growing the buffer. The copy loop appends each value from its input slice.
 fn decode_string_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<(Vec<i32>, Vec<u8>)> {
-    // Each value is at least its one-byte varint length prefix, so the input
-    // cannot hold more than `remaining()` values. Cap both reservations there
-    // before the read loop: a genuine `num_rows`-row column has >= `num_rows`
-    // payload bytes, so the cap equals `num_rows` and never reallocates, while a
-    // hostile count near the block size cannot drive a 4x (i32 offsets)
-    // over-reservation ahead of the truncation error.
+    // Each value needs at least one prefix byte. Bound reservations by input size.
     let value_capacity = reader.capacity_for(num_rows, 1);
     let mut offsets = Vec::with_capacity(value_capacity + 1);
-    // Reserve a lower bound of one byte per value so the common short-string
-    // case does not start from a zero-capacity buffer and reallocate from
-    // scratch on the first few pushes. `extend_from_slice` still grows it for
-    // longer strings.
     let mut data = Vec::with_capacity(value_capacity);
     let mut offset: i32 = 0;
     offsets.push(offset);
 
-    for _ in 0..num_rows {
+    for row in 0..num_rows {
         let len = varint_usize(reader.read_varint()?, "String value length")?;
         // Arrow 32-bit offsets cap one chunk's string data at i32::MAX bytes.
         // Past that, `offset + len` would wrap to a negative value in release
@@ -510,6 +504,14 @@ fn decode_string_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<(V
         // stay separate chunks, so the 2 GiB cap is per chunk, not per result.
         offset = next_string_offset(offset, len)?;
         let bytes = reader.read_slice(len)?;
+        if len > data.capacity() - data.len()
+            && len >= WIDE_STRING_VALUE_BYTES
+            && reader.remaining() >= LARGE_STRING_DATA_BYTES
+        {
+            let mut tail = ByteReader::new(reader.remaining_slice());
+            let total = scan_string_data(&mut tail, num_rows - row - 1, offset)? as usize;
+            data.reserve_exact(total - data.len());
+        }
         data.extend_from_slice(bytes);
         offsets.push(offset);
     }
@@ -517,10 +519,19 @@ fn decode_string_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<(V
     Ok((offsets, data))
 }
 
+fn scan_string_data(reader: &mut ByteReader, rows: usize, mut offset: i32) -> io::Result<i32> {
+    for _ in 0..rows {
+        let len = varint_usize(reader.read_varint()?, "String value length")?;
+        offset = next_string_offset(offset, len)?;
+        reader.skip(len)?;
+    }
+    Ok(offset)
+}
+
 /// Advance one String run's running Arrow i32 offset past a value of `len`
-/// bytes, rejecting a run whose data would exceed `i32::MAX` bytes. Shared by
-/// [`decode_string_data`] and both completeness-scan walkers so all three reject
-/// the same runs with the same error, before any payload byte is read.
+/// bytes, rejecting a run whose data would exceed `i32::MAX` bytes. The copy,
+/// lookahead, and completeness scans use the same check before reading or
+/// skipping each value's payload.
 #[inline]
 fn next_string_offset(offset: i32, len: usize) -> io::Result<i32> {
     i32::try_from(len)
@@ -6338,12 +6349,7 @@ fn skip_column_body(
         ChType::Int128 | ChType::UInt128 => reader.skip(num_rows.saturating_mul(16))?,
         ChType::Int256 | ChType::UInt256 => reader.skip(num_rows.saturating_mul(32))?,
         ChType::String => {
-            let mut offset = 0i32;
-            for _ in 0..num_rows {
-                let len = varint_usize(reader.read_varint()?, "String value length")?;
-                offset = next_string_offset(offset, len)?;
-                reader.skip(len)?;
-            }
+            scan_string_data(reader, num_rows, 0)?;
         }
         // Aggregate states have no outer length. Walk the run through the same
         // boundary-only codec materializing decode uses (via

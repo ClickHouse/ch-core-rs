@@ -15,8 +15,9 @@ publish = false
 ch-core-rs = { path = "../.." }
 
 [dev-dependencies]
-# Checksums for hand-built NONE compression frames in tests.
+# Build NONE and ZSTD compression frames in tests.
 cityhash-rs = "1.0.1"
+zstd = { version = "0.14", default-features = false }
 
 [[bench]]
 name = "insert_data"
