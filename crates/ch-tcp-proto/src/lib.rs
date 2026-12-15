@@ -1168,6 +1168,8 @@ pub struct Connection {
     active_query_has_server_packet: bool,
     /// Compression flag snapshotted when the active Query was written.
     active_query_compression: bool,
+    /// Native byte length of the last Data block in the active Query.
+    last_data_block_len: usize,
     /// Whether INSERT data was queued before the server's sample block.
     active_query_early_insert_data: bool,
     /// Whether the INSERT terminator was queued before the sample block.
@@ -1282,6 +1284,7 @@ impl Connection {
             active_query_sent_settings: false,
             active_query_has_server_packet: false,
             active_query_compression: false,
+            last_data_block_len: 0,
             active_query_early_insert_data: false,
             active_query_early_insert_finish: false,
             insert_variant_schema: None,
@@ -1312,13 +1315,13 @@ impl Connection {
     /// [`InsertBlockError::TooLarge`] before output or state changes; it does
     /// not fail the connection.
     ///
-    /// Plain block memory is allocated from bytes actually received. For a
-    /// compressed block, the engine waits for the complete frame, then grows
-    /// the plaintext buffer geometrically from the frame's declared plaintext
-    /// size before checksum verification and decompression. That size is at
-    /// most this limit and at most what the frame's received payload can
-    /// expand to under its codec. Its requested capacity never exceeds this
-    /// limit. The compressed frame is buffered separately, up to the
+    /// Native block allocations are based on received bytes and, for a
+    /// partial Data block, the last Data block's length in the same query.
+    /// For a compressed block, the engine waits for each complete frame
+    /// before reserving for its validated plaintext size. The Data block hint
+    /// can apply from the second frame on. Requested Native capacity never
+    /// exceeds this limit.
+    /// The compressed frame is buffered separately, up to the
     /// worst-case compressed size of this limit, so one compressed block can
     /// hold about twice this limit in memory.
     /// The same value is the retention budget shared by both fields of a later
@@ -1607,6 +1610,7 @@ impl Connection {
         self.active_query_sent_settings = !query.settings.is_empty();
         self.active_query_has_server_packet = false;
         self.active_query_compression = self.compression;
+        self.last_data_block_len = 0;
         self.active_query_early_insert_data = false;
         self.active_query_early_insert_finish = false;
         self.insert_variant_schema = None;
@@ -2167,6 +2171,9 @@ impl Connection {
                         }
                     };
                     if let Some(completed) = completed {
+                        if completed.kind == BlockKind::Data {
+                            self.last_data_block_len = completed.native.len();
+                        }
                         if completed.kind == BlockKind::InsertSchema {
                             if completed.num_columns == 0 || completed.num_rows != 0 {
                                 return Err(ParseError::Protocol(
@@ -2361,11 +2368,17 @@ impl Connection {
                 kind,
                 BlockKind::Data | BlockKind::Totals | BlockKind::Extremes | BlockKind::InsertSchema
             );
+        let native_hint = if kind == BlockKind::Data {
+            self.last_data_block_len.min(self.max_block_bytes)
+        } else {
+            0
+        };
         self.pending = Some(PendingPacket::Block(BlockProgress::new(
             kind,
             revision,
             self.max_block_bytes,
             compressed,
+            native_hint,
         )));
     }
 
@@ -2471,6 +2484,7 @@ struct BlockProgress {
     table_name_done: bool,
     scanner: BlockScanner,
     native: Vec<u8>,
+    native_hint: usize,
     compressed: bool,
     frame: Vec<u8>,
     /// Header of the frame being buffered, once its prefix has arrived.
@@ -2487,12 +2501,19 @@ struct CompletedBlock {
 }
 
 impl BlockProgress {
-    fn new(kind: BlockKind, revision: u64, limit: usize, compressed: bool) -> Self {
+    fn new(
+        kind: BlockKind,
+        revision: u64,
+        limit: usize,
+        compressed: bool,
+        native_hint: usize,
+    ) -> Self {
         Self {
             kind,
             table_name_done: false,
             scanner: native_scanner(revision),
             native: Vec::new(),
+            native_hint,
             compressed,
             frame: Vec::new(),
             frame_header: None,
@@ -2523,8 +2544,8 @@ impl BlockProgress {
                 limit: self.limit,
             }));
         }
-        let offered = bytes.len().min(remaining);
         let previous = self.native.len();
+        let mut offered = bytes.len().min(remaining);
         if previous == 0 {
             let boundary = self
                 .scanner
@@ -2538,6 +2559,7 @@ impl BlockProgress {
                 ..
             } = boundary
             {
+                self.native.reserve_exact(consumed);
                 self.native.extend_from_slice(&bytes[..consumed]);
                 return Ok((
                     consumed,
@@ -2550,7 +2572,12 @@ impl BlockProgress {
                     }),
                 ));
             }
-            extend_bounded(&mut self.native, &bytes[..offered], self.limit);
+            if self.native_hint <= offered
+                || self.native.try_reserve_exact(self.native_hint).is_err()
+            {
+                self.native.reserve_exact(offered);
+            }
+            self.native.extend_from_slice(&bytes[..offered]);
             if self.native.len() == self.limit {
                 return Err(ParseError::Protocol(ProtocolError::NativeBlockTooLarge {
                     limit: self.limit,
@@ -2559,6 +2586,10 @@ impl BlockProgress {
             return Ok((offered, None));
         }
 
+        // Stop at the hint so bytes of the next packet do not force a grow.
+        if previous < self.native_hint {
+            offered = offered.min(self.native_hint - previous);
+        }
         extend_bounded(&mut self.native, &bytes[..offered], self.limit);
         let boundary = self
             .scanner
@@ -2590,7 +2621,7 @@ impl BlockProgress {
                 consumed_now,
                 Some(CompletedBlock {
                     kind: self.kind,
-                    native: std::mem::take(&mut self.native),
+                    native: self.take_native(),
                     num_columns,
                     num_rows,
                     is_empty_sentinel: num_rows == 0 && num_columns == 0,
@@ -2661,7 +2692,14 @@ impl BlockProgress {
 
         let previous = self.native.len();
         let needed = previous.saturating_add(header.plaintext_size());
-        if needed > self.native.capacity() {
+        if needed > self.native.capacity()
+            && (previous == 0
+                || self.native_hint < needed
+                || self
+                    .native
+                    .try_reserve_exact(self.native_hint - previous)
+                    .is_err())
+        {
             let target = self
                 .native
                 .capacity()
@@ -2711,7 +2749,7 @@ impl BlockProgress {
                 consumed,
                 Some(CompletedBlock {
                     kind: self.kind,
-                    native: std::mem::take(&mut self.native),
+                    native: self.take_native(),
                     num_columns,
                     num_rows,
                     is_empty_sentinel: num_rows == 0 && num_columns == 0,
@@ -2724,6 +2762,14 @@ impl BlockProgress {
             }));
         }
         Ok((consumed, None))
+    }
+
+    fn take_native(&mut self) -> Vec<u8> {
+        let len = self.native.len();
+        if self.native.capacity() - len > (len / 8).max(1 << 20) {
+            self.native.shrink_to_fit();
+        }
+        std::mem::take(&mut self.native)
     }
 }
 
