@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
+use ch_core_rs::batch::ColBatch;
 use ch_core_rs::compression::{
     decompress_frame_into, frame_header, write_lz4_frame, ChecksumMode, CompressionError,
     FrameHeader,
@@ -12,8 +13,9 @@ use ch_core_rs::compression::{
 use ch_core_rs::native::decode::{
     native_header_columns, parse_wire_type, DecodeError, DecodeOptions,
 };
+use ch_core_rs::native::encode::{prepare_encode_block, EncodeError, EncodeOptions};
 use ch_core_rs::native::stream_decoder::{BlockBoundary, BlockScanner};
-use ch_core_rs::schema::ChType;
+use ch_core_rs::schema::{ChType, Field};
 
 /// The highest TCP protocol revision this crate declares.
 pub const ENGINE_REVISION: u64 = 54_460;
@@ -65,6 +67,11 @@ pub const DEFAULT_MAX_BLOCK_BYTES: usize = 1024 * 1024 * 1024;
 /// Smaller values are raised to it, so the cap can never reject the TCP
 /// end-of-data marker or a small schema block.
 pub const MIN_MAX_BLOCK_BYTES: usize = 1024;
+/// Maximum idle capacity retained for recycled Data blocks, compressed INSERT
+/// scratch, and swapped empty output buffers: 16 MiB.
+const RETAINED_BLOCK_CAP: usize = 16 * 1024 * 1024;
+/// Maximum idle capacity retained for compressed frame scratch: 2 MiB.
+const RETAINED_FRAME_CAP: usize = 2 * 1024 * 1024;
 const QUERY_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 /// Engine cap for wire setting names. The server reads names up to 1 GiB.
 /// This bounds user-controlled identifiers independently of their values.
@@ -491,8 +498,8 @@ pub enum Event {
     ///
     /// This is separate from [`Event::Data`] so a driver cannot accidentally
     /// treat the INSERT sample block as SELECT result data. After draining
-    /// this event, [`Connection::insert_data`] accepts client blocks while
-    /// the upload is open.
+    /// this event, [`Connection::insert_data`] and [`Connection::insert_block`]
+    /// accept client blocks while the upload is open.
     InsertSchema(Vec<u8>),
     /// Textual INSERT column metadata sent before [`Event::InsertSchema`]
     /// when omitted-field defaults are enabled.
@@ -709,8 +716,9 @@ pub enum ProtocolError {
         /// Maximum Query packet length.
         limit: usize,
     },
-    /// Bytes passed to [`Connection::insert_data`] were rejected: too large,
-    /// or not exactly one complete Native block with at least one column.
+    /// Bytes passed to [`Connection::insert_data`] or a batch passed to
+    /// [`Connection::insert_block`] were rejected: too large, malformed, or
+    /// not one complete Native block with at least one column.
     /// The connection is unchanged. The reason is the inner error, also
     /// returned by [`Error::source`].
     InvalidInsertBlock(InsertBlockError),
@@ -735,14 +743,16 @@ pub enum ProtocolError {
     /// An inbound error fails the connection because its next packet boundary
     /// cannot be found safely. An outbound framing error leaves output and
     /// state unchanged. Allocation failures from [`Connection::insert_data`]
-    /// use [`ProtocolError::InsertOutputAllocationFailed`]. The
+    /// and [`Connection::insert_block`] use
+    /// [`ProtocolError::InsertOutputAllocationFailed`]. The
     /// [`CompressionError`] is also returned by [`Error::source`].
     Compression(CompressionError),
     /// An inbound Native block exceeded the per-packet limit. Always fatal:
     /// the connection fails with [`FailureKind::Protocol`].
     ///
-    /// An oversized outbound [`Connection::insert_data`] block is reported
-    /// as [`InsertBlockError::TooLarge`] instead, so this variant never
+    /// An oversized outbound [`Connection::insert_data`] or
+    /// [`Connection::insert_block`] payload is reported as
+    /// [`InsertBlockError::TooLarge`] instead, so this variant never
     /// describes a recoverable rejection.
     NativeBlockTooLarge {
         /// Maximum Native block length.
@@ -989,6 +999,9 @@ impl From<CompressionError> for ProtocolError {
 pub enum InsertBlockError {
     /// The Native block scanner rejected malformed bytes.
     Decode(Arc<DecodeError>),
+    /// Core rejected an inconsistent or unsupported [`ColBatch`] in
+    /// [`Connection::insert_block`].
+    Encode(Arc<EncodeError>),
     /// The payload ended before one complete block.
     Truncated,
     /// Bytes followed the first complete block.
@@ -1029,6 +1042,8 @@ impl fmt::Display for InsertBlockError {
         match self {
             // The DecodeError is reported through `source`, not repeated here.
             Self::Decode(_) => formatter.write_str("Native block scan failed"),
+            // The EncodeError is reported through `source`, not repeated here.
+            Self::Encode(_) => formatter.write_str("Native block encode failed"),
             Self::Truncated => formatter.write_str("payload is truncated"),
             Self::TrailingBytes { consumed, len } => write!(
                 formatter,
@@ -1056,6 +1071,7 @@ impl PartialEq for InsertBlockError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Decode(left), Self::Decode(right)) => left.to_string() == right.to_string(),
+            (Self::Encode(left), Self::Encode(right)) => left == right,
             (Self::Truncated, Self::Truncated) | (Self::NoColumns, Self::NoColumns) => true,
             (
                 Self::TrailingBytes {
@@ -1104,6 +1120,7 @@ impl Error for InsertBlockError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Decode(error) => Some(error.as_ref()),
+            Self::Encode(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -1175,6 +1192,18 @@ pub struct Connection {
     /// InsertSchema name, raw type text and type of each column that
     /// contains a Variant. `None` when no column contains one.
     insert_variant_schema: Option<Vec<VariantSchemaColumn>>,
+    /// Byte length of the most recent non-sentinel `BlockKind::Data` block in
+    /// the active query, or `0` before the first block and between queries.
+    last_data_block_len: usize,
+    /// Cleared Data block buffer returned by [`Self::recycle_block`] or
+    /// reclaimed from the filtered TCP Data sentinel.
+    recycled_block: Vec<u8>,
+    /// Cleared scratch buffer for compressed inbound frames that straddle
+    /// transport reads.
+    frame_buf: Vec<u8>,
+    /// Cleared scratch buffer for encoding compressed [`Self::insert_block`]
+    /// batches before LZ4 framing.
+    insert_buf: Vec<u8>,
     /// The error that moved the engine to `Failed(Protocol)`, returned again
     /// by `finish`.
     protocol_error: Option<ProtocolError>,
@@ -1223,10 +1252,13 @@ impl Connection {
     /// `src/Core/Protocol.h`.
     ///
     /// The queued Client Hello holds the plaintext password until
-    /// [`Self::take_output`] hands it to the driver. The output buffer is
-    /// allocated at the Hello's exact size so that it does not reallocate
-    /// while it holds the password, but nothing is zeroized: the engine
-    /// makes no zeroization promise. Take the output before feeding the
+    /// [`Self::take_output`] or [`Self::swap_output`] hands it to the driver.
+    /// The output buffer is allocated at the Hello's exact size so that it
+    /// does not reallocate while it holds the password, but nothing is
+    /// zeroized: the engine makes no zeroization promise. Callers that do not
+    /// want to recycle the buffer that held the password should use
+    /// [`Self::take_output`] for the initial Hello write rather than swapping
+    /// that buffer back into the engine. Take the output before feeding the
     /// Server Hello, or the queued addendum may grow the buffer and leave a
     /// stale copy in freed memory.
     ///
@@ -1285,6 +1317,10 @@ impl Connection {
             active_query_early_insert_data: false,
             active_query_early_insert_finish: false,
             insert_variant_schema: None,
+            last_data_block_len: 0,
+            recycled_block: Vec::new(),
+            frame_buf: Vec::new(),
+            insert_buf: Vec::new(),
             protocol_error: None,
             finish_result: None,
             input_limit: INPUT_LIMIT,
@@ -1298,7 +1334,8 @@ impl Connection {
     /// [`MIN_MAX_BLOCK_BYTES`], 1 KiB, is raised to it.
     ///
     /// The limit applies to every inbound block-carrying packet from the next
-    /// block that starts, and to each later [`Self::insert_data`] call: Data,
+    /// block that starts, and to each later [`Self::insert_data`] and
+    /// [`Self::insert_block`] call: Data,
     /// including the zero-column end-of-data marker, Totals, Extremes, Log,
     /// and ProfileEvents. Log blocks from
     /// `send_logs_level` and ProfileEvents blocks count against the same cap
@@ -1312,15 +1349,19 @@ impl Connection {
     /// [`InsertBlockError::TooLarge`] before output or state changes; it does
     /// not fail the connection.
     ///
+    /// Idle scratch and recycled buffers whose capacity exceeds the new
+    /// effective retention cap are dropped immediately; any packet already in
+    /// flight keeps its snapshotted limit.
+    ///
     /// Plain block memory is allocated from bytes actually received. For a
     /// compressed block, the engine waits for the complete frame, then grows
     /// the plaintext buffer geometrically from the frame's declared plaintext
     /// size before checksum verification and decompression. That size is at
     /// most this limit and at most what the frame's received payload can
     /// expand to under its codec. Its requested capacity never exceeds this
-    /// limit. The compressed frame is buffered separately, up to the
-    /// worst-case compressed size of this limit, so one compressed block can
-    /// hold about twice this limit in memory.
+    /// limit. The compressed frame is buffered separately when split across
+    /// reads, up to the worst-case compressed size of this limit, so one
+    /// compressed block can hold about twice this limit in memory.
     /// The same value is the retention budget shared by both fields of a later
     /// [`Event::TableColumns`]: bytes past it are skipped and the event has
     /// `truncated: true`, so metadata size alone does not fail the INSERT. A
@@ -1330,6 +1371,17 @@ impl Connection {
     /// TableColumns packet begins.
     pub fn with_max_block_bytes(mut self, limit: usize) -> Self {
         self.max_block_bytes = limit.max(MIN_MAX_BLOCK_BYTES);
+        let block_cap = RETAINED_BLOCK_CAP.min(self.max_block_bytes);
+        if self.recycled_block.capacity() > block_cap {
+            self.recycled_block = Vec::new();
+        }
+        if self.insert_buf.capacity() > block_cap {
+            self.insert_buf = Vec::new();
+        }
+        let frame_cap = RETAINED_FRAME_CAP.min(max_frame_len(self.max_block_bytes));
+        if self.frame_buf.capacity() > frame_cap {
+            self.frame_buf = Vec::new();
+        }
         self
     }
 
@@ -1378,6 +1430,52 @@ impl Connection {
     /// written regardless.
     pub fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.output)
+    }
+
+    /// Delivers all queued output bytes into `buf` and reuses `buf`'s previous
+    /// backing allocation for later outbound packets when within the engine's
+    /// idle retention cap (16 MiB, bounded by [`Self::with_max_block_bytes`]).
+    ///
+    /// `buf` is cleared unconditionally before swapping, even when no output
+    /// is queued, so any bytes previously in `buf` are discarded. Finish any
+    /// partial socket write from `buf` before calling `swap_output` again.
+    /// When `buf`'s capacity exceeds the idle cap or the connection is in a
+    /// terminal state, all queued output is still moved into `buf` and `buf`'s
+    /// previous allocation is dropped rather than retained.
+    ///
+    /// `Vec::clear` does not zeroize memory. Callers that want to avoid
+    /// recycling the buffer that held the initial Client Hello password should
+    /// call [`Self::take_output`] for the Hello write (see [`Self::new`]).
+    pub fn swap_output(&mut self, buf: &mut Vec<u8>) {
+        buf.clear();
+        let cap_limit = RETAINED_BLOCK_CAP.min(self.max_block_bytes);
+        if !self.is_terminal() && buf.capacity() <= cap_limit {
+            std::mem::swap(&mut self.output, buf);
+        } else {
+            *buf = std::mem::take(&mut self.output);
+        }
+    }
+
+    /// Returns a consumed [`Event::Data`] buffer to the engine so the next
+    /// inbound Data block can reuse its backing allocation.
+    ///
+    /// `block` is cleared immediately. Buffers with zero capacity, buffers
+    /// whose capacity exceeds the idle retention cap (16 MiB, bounded by
+    /// [`Self::with_max_block_bytes`]), and donations in a terminal state are
+    /// dropped rather than retained. When the engine already holds a recycled
+    /// buffer, the larger within-cap capacity is kept.
+    pub fn recycle_block(&mut self, mut block: Vec<u8>) {
+        block.clear();
+        if self.is_terminal() {
+            return;
+        }
+        let cap_limit = RETAINED_BLOCK_CAP.min(self.max_block_bytes);
+        if block.capacity() == 0 || block.capacity() > cap_limit {
+            return;
+        }
+        if block.capacity() > self.recycled_block.capacity() {
+            self.recycled_block = block;
+        }
     }
 
     /// Returns the next completed event, oldest first.
@@ -1438,7 +1536,8 @@ impl Connection {
     /// Starts an INSERT that may request client Native blocks.
     ///
     /// The queued bytes are the Query packet followed by the empty Data block
-    /// that terminates external tables. [`Self::insert_data`] can queue data
+    /// that terminates external tables. [`Self::insert_data`] and
+    /// [`Self::insert_block`] can queue data
     /// before the schema, followed by [`Self::finish_insert`] to end the upload.
     /// If the schema needs validation before further writes, wait for
     /// [`Event::InsertSchema`].
@@ -1610,6 +1709,7 @@ impl Connection {
         self.active_query_early_insert_data = false;
         self.active_query_early_insert_finish = false;
         self.insert_variant_schema = None;
+        self.last_data_block_len = 0;
         self.state = next_state;
         Ok(())
     }
@@ -1657,25 +1757,7 @@ impl Connection {
     /// flushes `CompressedWriteBuffer` after each Native block, keeping the
     /// packet code and table name outside compression.
     pub fn insert_data(&mut self, native_block: &[u8]) -> Result<(), ProtocolError> {
-        if self.active_query_early_insert_finish {
-            return Err(ProtocolError::InvalidState {
-                operation: "send INSERT data after finish_insert",
-                state: self.state,
-            });
-        }
-        if !matches!(self.state, State::AwaitingInsertSchema | State::Inserting) {
-            return Err(ProtocolError::InvalidState {
-                operation: "send INSERT data",
-                state: self.state,
-            });
-        }
-        if self.insert_write_is_blocked() {
-            return Err(ProtocolError::InvalidState {
-                operation:
-                    "send INSERT data while a non-telemetry server packet is queued or partly received",
-                state: self.state,
-            });
-        }
+        self.check_insert_write_ready()?;
         if native_block.len() > self.max_block_bytes {
             return Err(ProtocolError::InvalidInsertBlock(
                 InsertBlockError::TooLarge {
@@ -1728,29 +1810,14 @@ impl Connection {
         }
 
         let additional = if self.active_query_compression {
-            native_block
-                .chunks(INSERT_FRAME_PLAINTEXT)
-                .try_fold(2_usize, |total, chunk| {
-                    let len = chunk.len();
-                    total.checked_add(FRAME_PREFIX_LEN + len + len / 255 + 16)
-                })
+            compressed_insert_packet_bound(native_block)
         } else {
             native_block.len().checked_add(2)
         }
         .ok_or(ProtocolError::InsertOutputAllocationFailed {
             additional: usize::MAX,
         })?;
-        // Reserve the whole packet before writing any of it, so a failure
-        // leaves `output` untouched and the header and body are written
-        // without a reallocation between them. Exact sizing for an empty
-        // queue avoids slack in the common take-after-every-write driver;
-        // amortized growth otherwise keeps repeated untaken writes linear.
-        let reserved = if self.output.is_empty() {
-            self.output.try_reserve_exact(additional)
-        } else {
-            self.output.try_reserve(additional)
-        };
-        reserved.map_err(|_| ProtocolError::InsertOutputAllocationFailed { additional })?;
+        self.reserve_insert_output(additional)?;
         let start = self.output.len();
         put_varuint(&mut self.output, CLIENT_PACKET_DATA);
         put_string(&mut self.output, "");
@@ -1771,6 +1838,174 @@ impl Connection {
         }
         self.active_query_early_insert_data |= self.state == State::AwaitingInsertSchema;
         Ok(())
+    }
+
+    /// Encodes `batch` at this connection's effective revision and queues it
+    /// as one client Data packet for an INSERT, avoiding an intermediate
+    /// encoded `Vec<u8>` on uncompressed uploads and reusing an internal
+    /// scratch buffer on compressed uploads.
+    ///
+    /// Shares the state, early-upload, and write-barrier rules of
+    /// [`Self::insert_data`]. A zero-row batch with at least one column is
+    /// valid upload data and does not end the upload.
+    ///
+    /// # Errors
+    ///
+    /// Every error is atomic: output and state are unchanged and the
+    /// connection stays usable.
+    ///
+    /// - [`ProtocolError::InvalidState`] under the same conditions as
+    ///   [`Self::insert_data`].
+    /// - [`ProtocolError::InvalidInsertBlock`] if encoding fails
+    ///   ([`InsertBlockError::Encode`]), the encoded Native block exceeds
+    ///   [`Self::with_max_block_bytes`] ([`InsertBlockError::TooLarge`]), the
+    ///   batch has zero columns ([`InsertBlockError::NoColumns`]), or a
+    ///   Variant column's member order disagrees with [`Event::InsertSchema`]
+    ///   ([`InsertBlockError::VariantOrderMismatch`]). Unlike
+    ///   [`Self::insert_data`], where the raw slice length is known up front,
+    ///   `insert_block` validates `batch` while computing its exact encoded
+    ///   length, so [`InsertBlockError::Encode`] precedes `TooLarge` and
+    ///   `NoColumns`.
+    /// - [`ProtocolError::InsertOutputAllocationFailed`] if the Data packet or
+    ///   compressed-upload scratch space cannot be reserved.
+    /// - [`ProtocolError::Compression`] if LZ4 framing fails.
+    pub fn insert_block(&mut self, batch: &ColBatch) -> Result<(), ProtocolError> {
+        self.check_insert_write_ready()?;
+
+        let mut encode_options = EncodeOptions::default();
+        encode_options.protocol_revision = self.effective_revision.unwrap_or(ENGINE_REVISION);
+        let prepared = prepare_encode_block(batch, &encode_options).map_err(|error| {
+            ProtocolError::InvalidInsertBlock(InsertBlockError::Encode(Arc::new(error)))
+        })?;
+        let exact_len = prepared.encoded_len();
+        if exact_len > self.max_block_bytes {
+            return Err(ProtocolError::InvalidInsertBlock(
+                InsertBlockError::TooLarge {
+                    len: exact_len,
+                    limit: self.max_block_bytes,
+                },
+            ));
+        }
+        // The server treats any zero-column block as end-of-data, regardless
+        // of its declared row count. Only finish_insert may send one.
+        if batch.num_columns() == 0 {
+            return Err(ProtocolError::InvalidInsertBlock(
+                InsertBlockError::NoColumns,
+            ));
+        }
+        if let Some(schema) = &self.insert_variant_schema {
+            check_batch_variant_order(&batch.schema.fields, schema)?;
+        }
+
+        if self.active_query_compression {
+            self.insert_buf.clear();
+            if self.insert_buf.capacity() < exact_len {
+                self.insert_buf
+                    .try_reserve_exact(exact_len - self.insert_buf.len())
+                    .map_err(|_| ProtocolError::InsertOutputAllocationFailed {
+                        additional: exact_len,
+                    })?;
+            }
+            if let Err(error) = prepared.encode_into(&mut self.insert_buf) {
+                self.cap_insert_buf();
+                return Err(ProtocolError::InvalidInsertBlock(InsertBlockError::Encode(
+                    Arc::new(error),
+                )));
+            }
+            debug_assert_eq!(self.insert_buf.len(), exact_len);
+            let Some(additional) = compressed_insert_packet_bound(&self.insert_buf) else {
+                self.cap_insert_buf();
+                return Err(ProtocolError::InsertOutputAllocationFailed {
+                    additional: usize::MAX,
+                });
+            };
+            if let Err(error) = self.reserve_insert_output(additional) {
+                self.cap_insert_buf();
+                return Err(error);
+            }
+            let start = self.output.len();
+            put_varuint(&mut self.output, CLIENT_PACKET_DATA);
+            put_string(&mut self.output, "");
+            for chunk in self.insert_buf.chunks(INSERT_FRAME_PLAINTEXT) {
+                if let Err(error) = write_lz4_frame(chunk, &mut self.output) {
+                    self.output.truncate(start);
+                    self.cap_insert_buf();
+                    return Err(match error {
+                        CompressionError::AllocationFailed { .. } => {
+                            ProtocolError::InsertOutputAllocationFailed { additional }
+                        }
+                        error => error.into(),
+                    });
+                }
+            }
+            self.cap_insert_buf();
+        } else {
+            let additional =
+                exact_len
+                    .checked_add(2)
+                    .ok_or(ProtocolError::InsertOutputAllocationFailed {
+                        additional: usize::MAX,
+                    })?;
+            self.reserve_insert_output(additional)?;
+            let start = self.output.len();
+            put_varuint(&mut self.output, CLIENT_PACKET_DATA);
+            put_string(&mut self.output, "");
+            if let Err(error) = prepared.encode_into(&mut self.output) {
+                self.output.truncate(start);
+                return Err(ProtocolError::InvalidInsertBlock(InsertBlockError::Encode(
+                    Arc::new(error),
+                )));
+            }
+            debug_assert_eq!(self.output.len() - start, additional);
+        }
+
+        self.active_query_early_insert_data |= self.state == State::AwaitingInsertSchema;
+        Ok(())
+    }
+
+    fn check_insert_write_ready(&self) -> Result<(), ProtocolError> {
+        if self.active_query_early_insert_finish {
+            return Err(ProtocolError::InvalidState {
+                operation: "send INSERT data after finish_insert",
+                state: self.state,
+            });
+        }
+        if !matches!(self.state, State::AwaitingInsertSchema | State::Inserting) {
+            return Err(ProtocolError::InvalidState {
+                operation: "send INSERT data",
+                state: self.state,
+            });
+        }
+        if self.insert_write_is_blocked() {
+            return Err(ProtocolError::InvalidState {
+                operation:
+                    "send INSERT data while a non-telemetry server packet is queued or partly received",
+                state: self.state,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reserves the whole packet before writing any of it, so a failure leaves
+    /// `output` untouched and the header and body are written without a
+    /// reallocation between them. Exact sizing for an empty queue avoids slack
+    /// in the common take-after-every-write driver; amortized growth otherwise
+    /// keeps repeated untaken writes linear.
+    fn reserve_insert_output(&mut self, additional: usize) -> Result<(), ProtocolError> {
+        let reserved = if self.output.is_empty() {
+            self.output.try_reserve_exact(additional)
+        } else {
+            self.output.try_reserve(additional)
+        };
+        reserved.map_err(|_| ProtocolError::InsertOutputAllocationFailed { additional })
+    }
+
+    fn cap_insert_buf(&mut self) {
+        self.insert_buf.clear();
+        let cap_limit = RETAINED_BLOCK_CAP.min(self.max_block_bytes);
+        if self.insert_buf.capacity() > cap_limit {
+            self.insert_buf = Vec::new();
+        }
     }
 
     /// Queues the zero-column Data block that ends an INSERT upload.
@@ -1904,6 +2139,7 @@ impl Connection {
             State::Closed => Ok(()),
             State::Ready if self.input.is_empty() && self.pending.is_none() => {
                 self.state = State::Closed;
+                self.release_idle_buffers();
                 Ok(())
             }
             State::Handshaking
@@ -1963,6 +2199,12 @@ impl Connection {
         matches!(self.state, State::Failed(_) | State::Closed)
     }
 
+    fn release_idle_buffers(&mut self) {
+        self.recycled_block = Vec::new();
+        self.frame_buf = Vec::new();
+        self.insert_buf = Vec::new();
+    }
+
     fn fail_protocol(&mut self) {
         self.state = State::Failed(FailureKind::Protocol);
         self.input = Vec::new();
@@ -1970,10 +2212,12 @@ impl Connection {
         self.pending = None;
         self.active_query_early_insert_data = false;
         self.active_query_early_insert_finish = false;
+        self.last_data_block_len = 0;
         // No bytes queued before a fatal protocol error are safe to write.
         // In particular, an INSERT upload must not continue after malformed
         // or unexpected server input.
-        self.output.clear();
+        self.output = Vec::new();
+        self.release_idle_buffers();
         // Queued events stay queued, so an input error never discards a
         // packet completed earlier in the same stream.
     }
@@ -2140,14 +2384,20 @@ impl Connection {
                             // Upload bytes not yet taken by the driver must
                             // never be sent after the server has rejected the
                             // INSERT, or as part of a later exchange.
-                            self.output.clear();
+                            if terminal {
+                                self.output = Vec::new();
+                            } else {
+                                self.output.clear();
+                            }
                         }
                         self.active_query_sent_settings = false;
                         self.active_query_has_server_packet = false;
                         self.active_query_compression = false;
                         self.active_query_early_insert_data = false;
                         self.active_query_early_insert_finish = false;
+                        self.last_data_block_len = 0;
                         let next_state = if terminal {
+                            self.release_idle_buffers();
                             State::Failed(FailureKind::ServerException)
                         } else {
                             State::Ready
@@ -2167,6 +2417,17 @@ impl Connection {
                         }
                     };
                     if let Some(completed) = completed {
+                        if progress.compressed {
+                            progress.frame.clear();
+                            let frame_cap_limit =
+                                RETAINED_FRAME_CAP.min(max_frame_len(self.max_block_bytes));
+                            if progress.frame.capacity() > 0
+                                && progress.frame.capacity() <= frame_cap_limit
+                                && progress.frame.capacity() > self.frame_buf.capacity()
+                            {
+                                self.frame_buf = std::mem::take(&mut progress.frame);
+                            }
+                        }
                         if completed.kind == BlockKind::InsertSchema {
                             if completed.num_columns == 0 || completed.num_rows != 0 {
                                 return Err(ParseError::Protocol(
@@ -2186,9 +2447,12 @@ impl Connection {
                                 Event::InsertSchema(completed.native),
                                 Some(next_state),
                             );
-                        } else if !(completed.kind == BlockKind::Data
-                            && completed.is_empty_sentinel)
-                        {
+                        } else if completed.kind == BlockKind::Data && completed.is_empty_sentinel {
+                            self.recycle_block(completed.native);
+                        } else {
+                            if completed.kind == BlockKind::Data {
+                                self.last_data_block_len = completed.native.len();
+                            }
                             self.queue_event(completed.kind.event(completed.native), None);
                         }
                     } else {
@@ -2294,6 +2558,7 @@ impl Connection {
                 self.active_query_compression = false;
                 self.active_query_early_insert_data = false;
                 self.active_query_early_insert_finish = false;
+                self.last_data_block_len = 0;
                 self.queue_event(Event::EndOfStream, Some(State::Ready));
             }
             (State::AwaitingInsertSchema, SERVER_PACKET_TABLE_COLUMNS) => {
@@ -2326,13 +2591,15 @@ impl Connection {
                 self.active_query_compression = false;
                 self.active_query_early_insert_data = false;
                 self.active_query_early_insert_finish = false;
+                self.last_data_block_len = 0;
                 self.queue_event(Event::EndOfStream, Some(State::Ready));
             }
             (State::AwaitingInsertSchema, SERVER_PACKET_END_OF_STREAM) => {
                 // ClickHouse v26.8.1.2041-lts, src/Server/TCPHandler.cpp:
                 // receivePacketsExpectQuery rejects stray Data after completion.
                 let next_state = if self.active_query_early_insert_data {
-                    self.output.clear();
+                    self.output = Vec::new();
+                    self.release_idle_buffers();
                     State::Failed(FailureKind::InsertEndedBeforeSchema)
                 } else {
                     State::Ready
@@ -2342,6 +2609,7 @@ impl Connection {
                 self.active_query_compression = false;
                 self.active_query_early_insert_data = false;
                 self.active_query_early_insert_finish = false;
+                self.last_data_block_len = 0;
                 self.queue_event(Event::EndOfStream, Some(next_state));
             }
             (state, packet) => {
@@ -2361,11 +2629,30 @@ impl Connection {
                 kind,
                 BlockKind::Data | BlockKind::Totals | BlockKind::Extremes | BlockKind::InsertSchema
             );
+        let limit = self.max_block_bytes;
+        let native_hint = if kind == BlockKind::Data {
+            self.last_data_block_len.min(limit)
+        } else {
+            0
+        };
+        let recycled_native = if kind == BlockKind::Data {
+            std::mem::take(&mut self.recycled_block)
+        } else {
+            Vec::new()
+        };
+        let frame = if compressed {
+            std::mem::take(&mut self.frame_buf)
+        } else {
+            Vec::new()
+        };
         self.pending = Some(PendingPacket::Block(BlockProgress::new(
             kind,
             revision,
-            self.max_block_bytes,
+            limit,
             compressed,
+            native_hint,
+            recycled_native,
+            frame,
         )));
     }
 
@@ -2471,6 +2758,8 @@ struct BlockProgress {
     table_name_done: bool,
     scanner: BlockScanner,
     native: Vec<u8>,
+    native_hint: usize,
+    recycled_cap: usize,
     compressed: bool,
     frame: Vec<u8>,
     /// Header of the frame being buffered, once its prefix has arrived.
@@ -2487,17 +2776,46 @@ struct CompletedBlock {
 }
 
 impl BlockProgress {
-    fn new(kind: BlockKind, revision: u64, limit: usize, compressed: bool) -> Self {
+    fn new(
+        kind: BlockKind,
+        revision: u64,
+        limit: usize,
+        compressed: bool,
+        native_hint: usize,
+        mut recycled_native: Vec<u8>,
+        mut frame: Vec<u8>,
+    ) -> Self {
+        recycled_native.clear();
+        if recycled_native.capacity() > limit {
+            recycled_native = Vec::new();
+        }
+        let recycled_cap = recycled_native.capacity();
+        frame.clear();
+        if !compressed || frame.capacity() > max_frame_len(limit) {
+            frame = Vec::new();
+        }
         Self {
             kind,
             table_name_done: false,
             scanner: native_scanner(revision),
-            native: Vec::new(),
+            native: recycled_native,
+            native_hint: native_hint.min(limit),
+            recycled_cap,
             compressed,
-            frame: Vec::new(),
+            frame,
             frame_header: None,
             limit,
         }
+    }
+
+    fn take_native(&mut self) -> Vec<u8> {
+        let len = self.native.len();
+        if self.native.capacity() > self.recycled_cap
+            && self.native.capacity().saturating_sub(len) > (len / 8).max(1 << 20)
+        {
+            self.native.shrink_to_fit();
+        }
+        std::mem::take(&mut self.native)
     }
 
     fn step(&mut self, bytes: &[u8]) -> ParseResult<(usize, Option<CompletedBlock>)> {
@@ -2523,7 +2841,7 @@ impl BlockProgress {
                 limit: self.limit,
             }));
         }
-        let offered = bytes.len().min(remaining);
+        let mut offered = bytes.len().min(remaining);
         let previous = self.native.len();
         if previous == 0 {
             let boundary = self
@@ -2538,19 +2856,40 @@ impl BlockProgress {
                 ..
             } = boundary
             {
-                self.native.extend_from_slice(&bytes[..consumed]);
+                if self.native.capacity() >= consumed {
+                    self.native.extend_from_slice(&bytes[..consumed]);
+                } else if self.recycled_cap > 0 {
+                    extend_bounded(&mut self.native, &bytes[..consumed], self.limit);
+                } else {
+                    self.native.reserve_exact(consumed);
+                    self.native.extend_from_slice(&bytes[..consumed]);
+                }
                 return Ok((
                     consumed,
                     Some(CompletedBlock {
                         kind: self.kind,
-                        native: std::mem::take(&mut self.native),
+                        native: self.take_native(),
                         num_columns,
                         num_rows,
                         is_empty_sentinel: num_rows == 0 && num_columns == 0,
                     }),
                 ));
             }
-            extend_bounded(&mut self.native, &bytes[..offered], self.limit);
+            if self.native.capacity() < self.native_hint && self.native_hint > offered {
+                let _ = self
+                    .native
+                    .try_reserve_exact(self.native_hint - self.native.len());
+            }
+            if self.native.capacity() < offered {
+                if self.recycled_cap > 0 {
+                    extend_bounded(&mut self.native, &bytes[..offered], self.limit);
+                } else {
+                    self.native.reserve_exact(offered);
+                    self.native.extend_from_slice(&bytes[..offered]);
+                }
+            } else {
+                self.native.extend_from_slice(&bytes[..offered]);
+            }
             if self.native.len() == self.limit {
                 return Err(ParseError::Protocol(ProtocolError::NativeBlockTooLarge {
                     limit: self.limit,
@@ -2559,6 +2898,9 @@ impl BlockProgress {
             return Ok((offered, None));
         }
 
+        if previous < self.native_hint {
+            offered = offered.min(self.native_hint - previous);
+        }
         extend_bounded(&mut self.native, &bytes[..offered], self.limit);
         let boundary = self
             .scanner
@@ -2590,7 +2932,7 @@ impl BlockProgress {
                 consumed_now,
                 Some(CompletedBlock {
                     kind: self.kind,
-                    native: std::mem::take(&mut self.native),
+                    native: self.take_native(),
                     num_columns,
                     num_rows,
                     is_empty_sentinel: num_rows == 0 && num_columns == 0,
@@ -2618,65 +2960,98 @@ impl BlockProgress {
         }
 
         let frame_cap = max_frame_len(self.limit);
-        let mut consumed = 0;
-        let header = match self.frame_header {
-            Some(header) => header,
-            None => {
-                let prefix_needed = FRAME_PREFIX_LEN.saturating_sub(self.frame.len());
-                let take = prefix_needed.min(bytes.len());
-                extend_bounded(&mut self.frame, &bytes[..take], frame_cap);
-                consumed += take;
-                if self.frame.len() < FRAME_PREFIX_LEN {
-                    return Ok((consumed, None));
-                }
-
-                // Core bounds the plaintext claim by the payload length.
-                let header = frame_header(&self.frame)
-                    .map_err(ProtocolError::from)
-                    .map_err(ParseError::Protocol)?;
-                if header.plaintext_size() > remaining
-                    || header.frame_len() > max_frame_len(remaining)
-                {
-                    return Err(ParseError::Protocol(ProtocolError::NativeBlockTooLarge {
-                        limit: self.limit,
-                    }));
-                }
-                self.frame_header = Some(header);
-                header
+        let (consumed, header, frame_slice) = if self.frame.is_empty()
+            && self.frame_header.is_none()
+            && bytes.len() >= FRAME_PREFIX_LEN
+        {
+            // Core bounds the plaintext claim by the payload length.
+            let header = frame_header(bytes)
+                .map_err(ProtocolError::from)
+                .map_err(ParseError::Protocol)?;
+            if header.plaintext_size() > remaining || header.frame_len() > max_frame_len(remaining)
+            {
+                return Err(ParseError::Protocol(ProtocolError::NativeBlockTooLarge {
+                    limit: self.limit,
+                }));
             }
-        };
+            let frame_len = header.frame_len();
+            if bytes.len() >= frame_len {
+                (frame_len, header, &bytes[..frame_len])
+            } else {
+                extend_bounded(&mut self.frame, bytes, frame_cap);
+                self.frame_header = Some(header);
+                return Ok((bytes.len(), None));
+            }
+        } else {
+            let mut consumed = 0;
+            let header = match self.frame_header {
+                Some(header) => header,
+                None => {
+                    let prefix_needed = FRAME_PREFIX_LEN.saturating_sub(self.frame.len());
+                    let take = prefix_needed.min(bytes.len());
+                    extend_bounded(&mut self.frame, &bytes[..take], frame_cap);
+                    consumed += take;
+                    if self.frame.len() < FRAME_PREFIX_LEN {
+                        return Ok((consumed, None));
+                    }
 
-        let frame_len = header.frame_len();
-        let frame_needed = frame_len.saturating_sub(self.frame.len());
-        let take = frame_needed.min(bytes.len().saturating_sub(consumed));
-        extend_bounded(
-            &mut self.frame,
-            &bytes[consumed..consumed + take],
-            frame_cap,
-        );
-        consumed += take;
-        if self.frame.len() < frame_len {
-            return Ok((consumed, None));
-        }
+                    // Core bounds the plaintext claim by the payload length.
+                    let header = frame_header(&self.frame)
+                        .map_err(ProtocolError::from)
+                        .map_err(ParseError::Protocol)?;
+                    if header.plaintext_size() > remaining
+                        || header.frame_len() > max_frame_len(remaining)
+                    {
+                        return Err(ParseError::Protocol(ProtocolError::NativeBlockTooLarge {
+                            limit: self.limit,
+                        }));
+                    }
+                    self.frame_header = Some(header);
+                    header
+                }
+            };
+
+            let frame_len = header.frame_len();
+            let frame_needed = frame_len.saturating_sub(self.frame.len());
+            let take = frame_needed.min(bytes.len().saturating_sub(consumed));
+            extend_bounded(
+                &mut self.frame,
+                &bytes[consumed..consumed + take],
+                frame_cap,
+            );
+            consumed += take;
+            if self.frame.len() < frame_len {
+                return Ok((consumed, None));
+            }
+            (consumed, header, &self.frame[..])
+        };
 
         let previous = self.native.len();
         let needed = previous.saturating_add(header.plaintext_size());
         if needed > self.native.capacity() {
-            let target = self
-                .native
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(self.limit);
-            self.native
-                .try_reserve_exact(target.saturating_sub(previous))
-                .map_err(|_| {
-                    ParseError::Protocol(ProtocolError::Compression(
-                        CompressionError::AllocationFailed { requested: target },
-                    ))
-                })?;
+            let hinted = previous > 0
+                && self.native_hint >= needed
+                && self
+                    .native
+                    .try_reserve_exact(self.native_hint - previous)
+                    .is_ok();
+            if !hinted {
+                let target = self
+                    .native
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(needed)
+                    .min(self.limit);
+                self.native
+                    .try_reserve_exact(target.saturating_sub(previous))
+                    .map_err(|_| {
+                        ParseError::Protocol(ProtocolError::Compression(
+                            CompressionError::AllocationFailed { requested: target },
+                        ))
+                    })?;
+            }
         }
-        let info = decompress_frame_into(&self.frame, ChecksumMode::Verify, &mut self.native)
+        let info = decompress_frame_into(frame_slice, ChecksumMode::Verify, &mut self.native)
             .map_err(ProtocolError::from)
             .map_err(ParseError::Protocol)?;
         self.frame.clear();
@@ -2711,7 +3086,7 @@ impl BlockProgress {
                 consumed,
                 Some(CompletedBlock {
                     kind: self.kind,
-                    native: std::mem::take(&mut self.native),
+                    native: self.take_native(),
                     num_columns,
                     num_rows,
                     is_empty_sentinel: num_rows == 0 && num_columns == 0,
@@ -2857,6 +3232,18 @@ fn max_frame_len(plaintext: usize) -> usize {
         .saturating_add(64)
 }
 
+/// Worst-case byte length of one compressed client Data packet for
+/// `native_block`: 2-byte packet header plus one LZ4 frame bound per 1 MiB
+/// plaintext chunk.
+fn compressed_insert_packet_bound(native_block: &[u8]) -> Option<usize> {
+    native_block
+        .chunks(INSERT_FRAME_PLAINTEXT)
+        .try_fold(2_usize, |total, chunk| {
+            let len = chunk.len();
+            total.checked_add(FRAME_PREFIX_LEN + len + len / 255 + 16)
+        })
+}
+
 /// Appends received block bytes, growing capacity geometrically but never
 /// past `limit`. The caller guarantees `buffer.len() + bytes.len() <= limit`.
 ///
@@ -2949,6 +3336,31 @@ fn check_variant_order(
                 InsertBlockError::VariantOrderMismatch {
                     column,
                     block_type: type_name,
+                    schema_type: schema.type_name.clone(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Typed-batch counterpart of [`check_variant_order`] for
+/// [`Connection::insert_block`]. `batch` has already passed `validate_block`,
+/// so `field.ch_type.to_string()` is the exact wire header `encode_block_into`
+/// writes.
+fn check_batch_variant_order(
+    fields: &[Field],
+    schema: &[VariantSchemaColumn],
+) -> Result<(), ProtocolError> {
+    for field in fields {
+        let Some(schema) = schema.iter().find(|schema| schema.name == field.name) else {
+            continue;
+        };
+        if variant_reordered(&field.ch_type, &schema.ch_type) {
+            return Err(ProtocolError::InvalidInsertBlock(
+                InsertBlockError::VariantOrderMismatch {
+                    column: field.name.clone(),
+                    block_type: field.ch_type.to_string(),
                     schema_type: schema.type_name.clone(),
                 },
             ));

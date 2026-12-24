@@ -400,20 +400,53 @@ fn decode_null_map(reader: &mut ByteReader, num_rows: usize) -> io::Result<Bitma
     Ok(Bitmap::from_ch_null_map(null_bytes))
 }
 
-/// Decode fixed-width primitives by reading wire bytes straight into a typed
-/// buffer.
+#[inline]
+fn decode_null_map_into(
+    reader: &mut ByteReader,
+    num_rows: usize,
+    nullable: bool,
+    validity: &mut Option<Bitmap>,
+) -> io::Result<()> {
+    if nullable {
+        let null_bytes = reader.read_slice(num_rows)?;
+        match validity {
+            Some(bm) => bm.fill_from_ch_null_map(null_bytes),
+            None => *validity = Some(Bitmap::from_ch_null_map(null_bytes)),
+        }
+    } else {
+        *validity = None;
+    }
+    Ok(())
+}
+
+#[inline]
+fn reset_validity_empty(validity: &mut Option<Bitmap>, nullable: bool) {
+    if nullable {
+        match validity {
+            Some(bm) => bm.fill_from_ch_null_map(&[]),
+            None => *validity = Some(Bitmap::empty()),
+        }
+    } else {
+        *validity = None;
+    }
+}
+
+/// Decode fixed-width primitives into an existing `Vec<T>`, reusing its
+/// backing allocation when sufficient.
 ///
 /// On little-endian platforms (x86, ARM) the wire bytes already are the
-/// in-memory representation, so we allocate the destination `Vec<T>` and copy
-/// the wire bytes directly into its backing store with a single
-/// `copy_nonoverlapping` — no per-element loop, no temporary buffer.
+/// in-memory representation, so we copy the wire bytes directly into the
+/// destination `Vec<T>` backing store with a single `copy_nonoverlapping`,
+/// with no per-element loop and no temporary buffer.
 ///
-/// The destination is allocated as `Vec<T>` (not a `Vec<u8>` reinterpreted as
-/// `Vec<T>`) so the allocation has T's alignment and is freed with T's layout;
-/// reinterpreting a `Vec<u8>` allocation as `Vec<T>` is undefined behavior.
-macro_rules! decode_primitive {
-    ($reader:expr, $num_rows:expr, $ty:ty) => {{
-        let num_rows = $num_rows;
+/// The destination is allocated as `Vec<T>` (never a `Vec<u8>` reinterpreted
+/// as `Vec<T>`) so the allocation has `T`'s alignment and is freed with `T`'s
+/// layout; reinterpreting a `Vec<u8>` allocation as `Vec<T>` is undefined
+/// behavior.
+macro_rules! decode_primitive_into {
+    ($reader:expr, $num_rows:expr, $ty:ty, $values:expr) => {{
+        let num_rows: usize = $num_rows;
+        let values: &mut Vec<$ty> = $values;
         // A row count from an untrusted header can overflow `usize` when scaled
         // to bytes. `checked_mul` turns that into an error instead of a wrapping
         // multiply (and the debug-build overflow panic), so the decoder never
@@ -428,49 +461,79 @@ macro_rules! decode_primitive {
             })?;
         // Borrow the exact wire bytes first; this bounds-checks the whole run
         // once and returns `UnexpectedEof` if the buffer is short. Reading
-        // before allocating also caps the `with_capacity` below at the bytes
-        // actually present, so a hostile row count cannot drive a giant
-        // allocation.
+        // before reserving also caps the allocation below at the bytes actually
+        // present, so a hostile row count cannot drive a giant allocation.
         let src: &[u8] = $reader.read_slice(total_bytes)?;
 
         #[cfg(target_endian = "little")]
         {
-            let mut values: Vec<$ty> = Vec::with_capacity(num_rows);
-            // Safety: `with_capacity(num_rows)` reserves exactly `total_bytes`
-            // bytes (`num_rows * size_of::<$ty>()`), correctly aligned for `$ty`.
-            // `src` is a `&[u8]` of exactly `total_bytes` length returned by
-            // `read_slice`, so the source and destination ranges are both valid
-            // for `total_bytes` and cannot overlap (`src` borrows the input
-            // buffer, `values` is a fresh allocation). We `set_len` to
-            // `num_rows` only after every byte is written; on the EOF path above
-            // we returned before allocating, so there is no partially
-            // initialized `Vec` to drop.
+            values.clear();
+            values.reserve_exact(num_rows);
+            // Safety: `values.clear()` set `len` to 0 and `values.reserve_exact(num_rows)`
+            // guarantees capacity for at least `num_rows` elements (`total_bytes`
+            // bytes), properly aligned for `$ty`. `src` is a `&[u8]` of exact
+            // length `total_bytes` returned by `read_slice`, while `values` owns a
+            // separate heap allocation, so the source and destination ranges are
+            // both valid for `total_bytes` and cannot overlap. Every `$ty`
+            // instantiated by this macro is a plain numeric primitive for which
+            // every bit pattern is valid, and `set_len(num_rows)` runs only after
+            // all `total_bytes` are copied; on the EOF path above we returned
+            // before modifying `values`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     src.as_ptr(),
-                    values.as_mut_ptr() as *mut u8,
+                    values.as_mut_ptr().cast::<u8>(),
                     total_bytes,
                 );
                 values.set_len(num_rows);
             }
-            values
         }
 
         // Big-endian fallback: byte-swap each little-endian wire element.
         #[cfg(target_endian = "big")]
         {
-            let values: Vec<$ty> = src
-                .chunks_exact(std::mem::size_of::<$ty>())
-                .map(|chunk| <$ty>::from_le_bytes(chunk.try_into().unwrap()))
-                .collect();
-            values
+            values.clear();
+            values.reserve_exact(num_rows);
+            values.extend(
+                src.chunks_exact(std::mem::size_of::<$ty>())
+                    .map(|chunk| <$ty>::from_le_bytes(chunk.try_into().unwrap())),
+            );
         }
+    }};
+}
+
+/// Decode fixed-width primitives into a fresh `Vec<T>` by delegating to
+/// [`decode_primitive_into!`].
+macro_rules! decode_primitive {
+    ($reader:expr, $num_rows:expr, $ty:ty) => {{
+        let mut values: Vec<$ty> = Vec::new();
+        decode_primitive_into!($reader, $num_rows, $ty, &mut values);
+        values
     }};
 }
 
 fn decode_bool_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<BoolColumn> {
     let wire_bytes = reader.read_slice(num_rows)?;
     Ok(BoolColumn::from_wire_bytes(wire_bytes))
+}
+
+/// Minimum remaining input bytes before `decode_string_data` performs a single
+/// lookahead scan to pre-reserve the exact byte total of wide String columns.
+const LARGE_STRING_DATA_BYTES: usize = 1 << 20;
+
+/// Minimum byte length of an overflowing String cell before the lookahead scan
+/// triggers, avoiding a scan on columns of short strings.
+const WIDE_STRING_VALUE_BYTES: usize = 64;
+
+/// Walk `rows` varint-prefixed String values from `reader`, advancing the
+/// running Arrow i32 `offset` and returning the final offset.
+fn scan_string_data(reader: &mut ByteReader, rows: usize, mut offset: i32) -> io::Result<i32> {
+    for _ in 0..rows {
+        let len = varint_usize(reader.read_varint()?, "String value length")?;
+        offset = next_string_offset(offset, len)?;
+        reader.skip(len)?;
+    }
+    Ok(offset)
 }
 
 /// Decode a String column into Arrow offsets plus a single data buffer.
@@ -494,10 +557,36 @@ fn decode_string_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<(V
     // scratch on the first few pushes. `extend_from_slice` still grows it for
     // longer strings.
     let mut data = Vec::with_capacity(value_capacity);
+    decode_string_data_into_presized(reader, num_rows, &mut offsets, &mut data)?;
+    Ok((offsets, data))
+}
+
+fn decode_string_data_into(
+    reader: &mut ByteReader,
+    num_rows: usize,
+    offsets: &mut Vec<i32>,
+    data: &mut Vec<u8>,
+) -> io::Result<()> {
+    let value_capacity = reader.capacity_for(num_rows, 1);
+    offsets.clear();
+    offsets.reserve(value_capacity + 1);
+    data.clear();
+    if data.capacity() < value_capacity {
+        data.reserve(value_capacity);
+    }
+    decode_string_data_into_presized(reader, num_rows, offsets, data)
+}
+
+fn decode_string_data_into_presized(
+    reader: &mut ByteReader,
+    num_rows: usize,
+    offsets: &mut Vec<i32>,
+    data: &mut Vec<u8>,
+) -> io::Result<()> {
     let mut offset: i32 = 0;
     offsets.push(offset);
 
-    for _ in 0..num_rows {
+    for row in 0..num_rows {
         let len = varint_usize(reader.read_varint()?, "String value length")?;
         // Arrow 32-bit offsets cap one chunk's string data at i32::MAX bytes.
         // Past that, `offset + len` would wrap to a negative value in release
@@ -510,11 +599,19 @@ fn decode_string_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<(V
         // stay separate chunks, so the 2 GiB cap is per chunk, not per result.
         offset = next_string_offset(offset, len)?;
         let bytes = reader.read_slice(len)?;
+        if len > data.capacity() - data.len()
+            && len >= WIDE_STRING_VALUE_BYTES
+            && reader.remaining() >= LARGE_STRING_DATA_BYTES
+        {
+            let mut tail = ByteReader::new(reader.remaining_slice());
+            let total = scan_string_data(&mut tail, num_rows - row - 1, offset)? as usize;
+            data.reserve_exact(total - data.len());
+        }
         data.extend_from_slice(bytes);
         offsets.push(offset);
     }
 
-    Ok((offsets, data))
+    Ok(())
 }
 
 /// Advance one String run's running Arrow i32 offset past a value of `len`
@@ -550,6 +647,24 @@ fn decode_fixed_binary_data(
     Ok(reader.read_slice(total)?.to_vec())
 }
 
+fn decode_fixed_binary_data_into(
+    reader: &mut ByteReader,
+    num_rows: usize,
+    width: usize,
+    data: &mut Vec<u8>,
+) -> io::Result<()> {
+    let total = num_rows.checked_mul(width).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "fixed-width column byte length overflows usize",
+        )
+    })?;
+    let src = reader.read_slice(total)?;
+    data.clear();
+    data.extend_from_slice(src);
+    Ok(())
+}
+
 /// Decode one dense BFloat16 run as exact little-endian two-byte words.
 ///
 /// At v26.6.1.1193-stable, `SerializationNumber<BFloat16>::deserializeBinaryBulk`
@@ -557,6 +672,16 @@ fn decode_fixed_binary_data(
 /// bytes verbatim on every host and makes the width invariant structural for
 /// the Arrow FixedSizeBinary(2) export.
 fn decode_bfloat16_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<Vec<[u8; 2]>> {
+    let mut values = Vec::new();
+    decode_bfloat16_data_into(reader, num_rows, &mut values)?;
+    Ok(values)
+}
+
+fn decode_bfloat16_data_into(
+    reader: &mut ByteReader,
+    num_rows: usize,
+    values: &mut Vec<[u8; 2]>,
+) -> io::Result<()> {
     let total = num_rows.checked_mul(2).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -564,16 +689,19 @@ fn decode_bfloat16_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<
         )
     })?;
     let src = reader.read_slice(total)?;
-    let mut values = Vec::<[u8; 2]>::with_capacity(num_rows);
-    // Safety: the allocation has capacity for exactly `num_rows` two-byte
-    // arrays, every bit pattern is valid for `[u8; 2]`, and `total` was checked
+    values.clear();
+    values.reserve(num_rows);
+    // Safety: `values.clear()` set `len` to 0 and `values.reserve(num_rows)`
+    // guarantees capacity for at least `num_rows` two-byte arrays (`total`
+    // bytes), every bit pattern is valid for `[u8; 2]`, and `total` was checked
     // as `num_rows * 2`. The copy initializes all elements before the Vec length
-    // is set, and source and destination are distinct allocations.
+    // is set, and `src` (borrowed from `reader`) and `values` (a distinct heap
+    // allocation) cannot overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), values.as_mut_ptr().cast::<u8>(), total);
         values.set_len(num_rows);
     }
-    Ok(values)
+    Ok(())
 }
 
 /// Checked byte counts for one QBit bulk run.
@@ -751,11 +879,11 @@ fn read_state_prefix(
     states: &mut Vec<StatePrefix>,
     depth: usize,
 ) -> Result<(), DecodeError> {
-    // A scalar or leaf column reads its prefix without ever descending, so the
-    // worklist stays empty and never allocates. The root starts in `next`; only
-    // container arms push onto `work`. `next` holds the root once, is drained on
-    // the first iteration, and is never refilled, so LIFO pop order (which the
-    // reversed container pushes rely on) is preserved exactly.
+    // Scalar, leaf, and single-child wrapper chains (`Nullable`, `Array`,
+    // `SimpleAggregateFunction`, etc.) step through `next` while `work` is
+    // empty, so non-branching columns never allocate. Once a multi-child
+    // container pushes siblings onto `work`, single-child arms push onto `work`
+    // as well until `work` drains, preserving exact LIFO pop order.
     let mut work: Vec<PrefixWork> = Vec::new();
     let mut next = Some(PrefixWork::Borrowed(ch_type, depth));
     while let Some(item) = next.take().or_else(|| work.pop()) {
@@ -764,16 +892,26 @@ fn read_state_prefix(
                 // Aliases have the exact state prefix of their physical type.
                 // A Nested expansion is owned; fixed aliases and SAF borrow.
                 if let Some(under) = current.physical_delegate_ref() {
-                    match under {
-                        Cow::Borrowed(under) => work.push(PrefixWork::Borrowed(under, depth + 1)),
-                        Cow::Owned(under) => work.push(PrefixWork::Owned(under, depth + 1)),
+                    let delegated = match under {
+                        Cow::Borrowed(under) => PrefixWork::Borrowed(under, depth + 1),
+                        Cow::Owned(under) => PrefixWork::Owned(under, depth + 1),
+                    };
+                    if work.is_empty() {
+                        next = Some(delegated);
+                    } else {
+                        work.push(delegated);
                     }
                     continue;
                 }
                 match current {
                     ChType::LowCardinality(_) => read_low_cardinality_state(reader, column)?,
                     ChType::Array(inner) | ChType::Nullable(inner) => {
-                        work.push(PrefixWork::Borrowed(inner, depth + 1));
+                        let child = PrefixWork::Borrowed(inner, depth + 1);
+                        if work.is_empty() {
+                            next = Some(child);
+                        } else {
+                            work.push(child);
+                        }
                     }
                     ChType::Tuple(elements) => {
                         for (_, element_type) in elements.iter().rev() {
@@ -820,13 +958,23 @@ fn read_state_prefix(
             }
             PrefixWork::Owned(current, depth) => {
                 if let Some(under) = current.physical_delegate() {
-                    work.push(PrefixWork::Owned(under, depth + 1));
+                    let delegated = PrefixWork::Owned(under, depth + 1);
+                    if work.is_empty() {
+                        next = Some(delegated);
+                    } else {
+                        work.push(delegated);
+                    }
                     continue;
                 }
                 match current {
                     ChType::LowCardinality(_) => read_low_cardinality_state(reader, column)?,
                     ChType::Array(inner) | ChType::Nullable(inner) => {
-                        work.push(PrefixWork::Owned(*inner, depth + 1));
+                        let child = PrefixWork::Owned(*inner, depth + 1);
+                        if work.is_empty() {
+                            next = Some(child);
+                        } else {
+                            work.push(child);
+                        }
                     }
                     ChType::Tuple(elements) => {
                         for (_, element_type) in elements.into_iter().rev() {
@@ -1376,6 +1524,155 @@ fn decode_low_cardinality(
     num_rows: usize,
     column: &str,
 ) -> Result<Column, DecodeError> {
+    let mut out = Column::Nothing(NothingColumn {
+        len: 0,
+        validity: None,
+    });
+    decode_low_cardinality_into(reader, inner, num_rows, column, &mut out)?;
+    Ok(out)
+}
+
+/// Read the raw index array and widen each native-width index into i32.
+///
+/// For a nullable inner type, wire index 0 is the NULL sentinel: those rows
+/// become null in `validity`, and their index is left at 0 (pointing at the
+/// harmless sentinel dictionary entry). An index value that does not fit i32
+/// is rejected, since Arrow dictionary indices are i32 and a per-block
+/// dictionary that large is not a real Native payload.
+#[allow(clippy::too_many_arguments)]
+fn decode_low_cardinality_indices_into(
+    reader: &mut ByteReader,
+    index_width: usize,
+    num_rows: usize,
+    num_keys: usize,
+    nullable: bool,
+    column: &str,
+    indices: &mut Vec<i32>,
+    validity: &mut Option<Bitmap>,
+) -> Result<(), DecodeError> {
+    let total = num_rows.checked_mul(index_width).ok_or_else(|| {
+        DecodeError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "LowCardinality index byte length overflows usize",
+        ))
+    })?;
+    let raw = reader.read_slice(total)?;
+
+    indices.clear();
+    indices.reserve(num_rows);
+
+    match index_width {
+        1 => decode_lc_indices_typed::<1>(
+            raw, num_rows, num_keys, nullable, column, indices, validity,
+        ),
+        2 => decode_lc_indices_typed::<2>(
+            raw, num_rows, num_keys, nullable, column, indices, validity,
+        ),
+        4 => decode_lc_indices_typed::<4>(
+            raw, num_rows, num_keys, nullable, column, indices, validity,
+        ),
+        8 => decode_lc_indices_typed::<8>(
+            raw, num_rows, num_keys, nullable, column, indices, validity,
+        ),
+        _ => unreachable!("index width validated to 1/2/4/8"),
+    }
+}
+
+#[inline]
+fn push_lc_index_typed<const W: usize>(
+    chunk: &[u8],
+    num_keys: u64,
+    nullable: bool,
+    column: &str,
+    indices: &mut Vec<i32>,
+) -> Result<bool, DecodeError> {
+    let raw_index = low_cardinality_raw_index(chunk);
+    // Compare in u64 space: `num_keys` is a usize but `raw_index` can be a
+    // full u64 (width 8), so an `as usize` cast on the index would truncate
+    // on a 32-bit target and could let an out-of-range index slip the bound.
+    if raw_index >= num_keys {
+        return Err(DecodeError::InvalidLowCardinality {
+            column: column.to_string(),
+            reason: "index value points outside the block dictionary",
+        });
+    }
+    if nullable && raw_index == 0 {
+        // Sentinel: row is null. Keep the i32 index at 0; the validity
+        // bitmap marks it null and the value is never read.
+        indices.push(0);
+        Ok(false)
+    } else {
+        // Bounded by num_keys above, which `check_header_count` capped at the
+        // remaining bytes, so this fits i32 for any real Native payload.
+        let idx = i32::try_from(raw_index).map_err(|_| DecodeError::InvalidLowCardinality {
+            column: column.to_string(),
+            reason: "index value exceeds i32::MAX",
+        })?;
+        indices.push(idx);
+        Ok(true)
+    }
+}
+
+fn decode_lc_indices_typed<const W: usize>(
+    raw: &[u8],
+    num_rows: usize,
+    num_keys: usize,
+    nullable: bool,
+    column: &str,
+    indices: &mut Vec<i32>,
+    validity: &mut Option<Bitmap>,
+) -> Result<(), DecodeError> {
+    let num_keys_u64 = num_keys as u64;
+    if !nullable {
+        *validity = None;
+        for chunk in raw.chunks_exact(W) {
+            push_lc_index_typed::<W>(chunk, num_keys_u64, false, column, indices)?;
+        }
+        return Ok(());
+    }
+
+    let bm = validity.get_or_insert_with(Bitmap::empty);
+    let (bm_buf, bm_len) = bm.reset_for_packing(num_rows);
+
+    let mut groups = raw.chunks_exact(W * 8);
+    for group in &mut groups {
+        let mut byte = 0u8;
+        for (bit, chunk) in group.chunks_exact(W).enumerate() {
+            if push_lc_index_typed::<W>(chunk, num_keys_u64, true, column, indices)? {
+                byte |= 1u8 << bit;
+            }
+        }
+        bm_buf.push(byte);
+    }
+    let rem = groups.remainder();
+    if !rem.is_empty() {
+        let mut byte = 0u8;
+        for (bit, chunk) in rem.chunks_exact(W).enumerate() {
+            if push_lc_index_typed::<W>(chunk, num_keys_u64, true, column, indices)? {
+                byte |= 1u8 << bit;
+            }
+        }
+        bm_buf.push(byte);
+    }
+    *bm_len = num_rows;
+    Ok(())
+}
+
+/// Decode one `LowCardinality(T)` body into `out`, reusing `DictionaryColumn`
+/// buffers in place when `out` is already `Column::Dictionary`.
+///
+/// The dictionary is a plain column of the removeNullable inner type, serialized
+/// with the inner type's `serializeBinaryBulk` (confirmed against
+/// `SerializationLowCardinality` at v26.6.1.1193-stable): the same body bytes as
+/// a normal column of T, carrying no per-column state prefix and no null map
+/// (nullability is the index-0 sentinel in the index stream).
+fn decode_low_cardinality_into(
+    reader: &mut ByteReader,
+    inner: &ChType,
+    num_rows: usize,
+    column: &str,
+    out: &mut Column,
+) -> Result<(), DecodeError> {
     // Resolve the inner through the shared helper: it strips the full
     // `SimpleAggregateFunction` chain (the only alias legal inside
     // LowCardinality, confirmed live at v26.6.1.1193-stable), unwraps the
@@ -1383,39 +1680,10 @@ fn decode_low_cardinality(
     // the dictionary body and null handling are those of the physical type for
     // both `LowCardinality(SAF(anyLast, Nullable(String)))` and a chained SAF.
     let (nullable, dict_value_type) = low_cardinality_dict_value_type(inner);
-
-    // Index type word. Native must not request a global dictionary, and must
-    // request additional keys (the per-block dictionary). The low two bits are
-    // the index width.
-    let index_word = reader.read_u64_le()?;
-    if index_word & LC_NEED_GLOBAL_DICTIONARY_BIT != 0 {
-        return Err(DecodeError::InvalidLowCardinality {
-            column: column.to_string(),
-            reason: "NeedGlobalDictionaryBit is set; Native never uses a global dictionary",
-        });
-    }
-    if index_word & LC_HAS_ADDITIONAL_KEYS_BIT == 0 {
-        return Err(DecodeError::InvalidLowCardinality {
-            column: column.to_string(),
-            reason: "HasAdditionalKeysBit is clear; Native always carries a per-block dictionary",
-        });
-    }
-    let index_width = match index_word & 0xFF {
-        0 => 1usize, // UInt8
-        1 => 2,      // UInt16
-        2 => 4,      // UInt32
-        3 => 8,      // UInt64
-        _ => {
-            return Err(DecodeError::InvalidLowCardinality {
-                column: column.to_string(),
-                reason: "index width tag is outside 0..=3",
-            })
-        }
-    };
+    let index_width = low_cardinality_index_width(reader.read_u64_le()?, column)?;
 
     // Per-block dictionary ("additional keys"): a count then that many inner
-    // values. The dictionary value count comes from the wire, so bound it by the
-    // bytes available before reserving, like the block header counts.
+    // values. Bound the count by the bytes available before reserving.
     let num_keys = usize::try_from(reader.read_u64_le()?).map_err(|_| {
         DecodeError::Io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -1423,7 +1691,27 @@ fn decode_low_cardinality(
         ))
     })?;
     check_header_count(num_keys, "LowCardinality dictionary size", reader)?;
-    let values = decode_low_cardinality_dictionary(reader, dict_value_type, num_keys, column)?;
+    if !is_low_cardinality_inner(dict_value_type) {
+        return Err(DecodeError::UnsupportedType {
+            column: column.to_string(),
+            type_name: format!("LowCardinality({dict_value_type})"),
+        });
+    }
+
+    let dict = match out {
+        Column::Dictionary(dict) => {
+            decode_leaf_into(reader, dict_value_type, num_keys, false, &mut dict.values)?;
+            dict
+        }
+        slot => {
+            let values = decode_column_body(reader, dict_value_type, num_keys, None)?;
+            *slot = Column::Dictionary(DictionaryColumn::new(Vec::new(), values));
+            let Column::Dictionary(dict) = slot else {
+                unreachable!("initialized to Column::Dictionary above");
+            };
+            dict
+        }
+    };
 
     // num_rows for this block, written again in the indexes stream. The block
     // header num_rows is authoritative; this must match it.
@@ -1440,120 +1728,16 @@ fn decode_low_cardinality(
         });
     }
 
-    // Indexes: a raw LE array of `index_width` bytes per row.
-    let (indices, validity) =
-        decode_low_cardinality_indices(reader, index_width, num_rows, num_keys, nullable, column)?;
-
-    let dict = match validity {
-        Some(bm) => DictionaryColumn::new_nullable(indices, values, bm),
-        None => DictionaryColumn::new(indices, values),
-    };
-    Ok(Column::Dictionary(dict))
-}
-
-/// Decode the per-block dictionary values for a `LowCardinality(T)` column.
-///
-/// The dictionary is a plain column of the removeNullable inner type, serialized
-/// with the inner type's `serializeBinaryBulk` (confirmed against
-/// `SerializationLowCardinality` at v26.6.1.1193-stable): the same body bytes as a
-/// normal column of T, carrying no per-column state prefix and no null map
-/// (nullability is the index-0 sentinel in the index stream). So this defers to
-/// the shared [`decode_column_body`] with `validity: None`, for any inner type in
-/// the LowCardinality allowlist ([`is_low_cardinality_inner`]). An inner type the
-/// crate does not decode or ClickHouse does not permit is rejected as
-/// `UnsupportedType` rather than mis-decoded.
-fn decode_low_cardinality_dictionary(
-    reader: &mut ByteReader,
-    dict_value_type: &ChType,
-    num_keys: usize,
-    column: &str,
-) -> Result<Column, DecodeError> {
-    if !is_low_cardinality_inner(dict_value_type) {
-        return Err(DecodeError::UnsupportedType {
-            column: column.to_string(),
-            type_name: format!("LowCardinality({dict_value_type})"),
-        });
-    }
-    decode_column_body(reader, dict_value_type, num_keys, None)
-}
-
-/// Read the raw index array and widen each native-width index into i32.
-///
-/// For a nullable inner type, wire index 0 is the NULL sentinel: those rows
-/// become null in the returned validity bitmap, and their index is left at 0
-/// (pointing at the harmless sentinel dictionary entry). An index value that
-/// does not fit i32 is rejected, since Arrow dictionary indices are i32 and a
-/// per-block dictionary that large is not a real Native payload.
-fn decode_low_cardinality_indices(
-    reader: &mut ByteReader,
-    index_width: usize,
-    num_rows: usize,
-    num_keys: usize,
-    nullable: bool,
-    column: &str,
-) -> Result<(Vec<i32>, Option<Bitmap>), DecodeError> {
-    let total = num_rows.checked_mul(index_width).ok_or_else(|| {
-        DecodeError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "LowCardinality index byte length overflows usize",
-        ))
-    })?;
-    let raw = reader.read_slice(total)?;
-
-    // `read_slice(total)` above already proved `total = num_rows * index_width`
-    // bytes are present, so `num_rows` is bounded by the bytes actually read
-    // (read-before-allocate, like `decode_primitive!`); no separate capacity cap
-    // is needed here.
-    let mut indices = Vec::with_capacity(num_rows);
-    // Per-row null map, only allocated for the nullable inner type. One byte per
-    // row, 0x00 = present, 0x01 = null, the same encoding `from_ch_null_map`
-    // consumes, so wire-index-0 rows are turned into Arrow nulls.
-    let mut null_map = if nullable {
-        Some(vec![0u8; num_rows])
-    } else {
-        None
-    };
-
-    for (row, chunk) in raw.chunks_exact(index_width).enumerate() {
-        let raw_index: u64 = match index_width {
-            1 => chunk[0] as u64,
-            2 => u16::from_le_bytes([chunk[0], chunk[1]]) as u64,
-            4 => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64,
-            8 => u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]),
-            // index_width came from the validated width tag; nothing else reaches here.
-            _ => unreachable!("index width validated to 1/2/4/8"),
-        };
-        // Compare in u64 space: `num_keys` is a usize but `raw_index` can be a
-        // full u64 (width 8), so an `as usize` cast on the index would truncate
-        // on a 32-bit target and could let an out-of-range index slip the bound.
-        if raw_index >= num_keys as u64 {
-            return Err(DecodeError::InvalidLowCardinality {
-                column: column.to_string(),
-                reason: "index value points outside the block dictionary",
-            });
-        }
-        if nullable && raw_index == 0 {
-            // Sentinel: row is null. Keep the i32 index at 0; the validity
-            // bitmap marks it null and the value is never read.
-            if let Some(nm) = null_map.as_mut() {
-                nm[row] = 0x01;
-            }
-            indices.push(0);
-        } else {
-            // Bounded by num_keys above, which `check_header_count` capped at the
-            // remaining bytes, so this fits i32 for any real Native payload.
-            let idx = i32::try_from(raw_index).map_err(|_| DecodeError::InvalidLowCardinality {
-                column: column.to_string(),
-                reason: "index value exceeds i32::MAX",
-            })?;
-            indices.push(idx);
-        }
-    }
-
-    let validity = null_map.map(|nm| Bitmap::from_ch_null_map(&nm));
-    Ok((indices, validity))
+    decode_low_cardinality_indices_into(
+        reader,
+        index_width,
+        num_rows,
+        num_keys,
+        nullable,
+        column,
+        &mut dict.indices,
+        &mut dict.validity,
+    )
 }
 
 /// Decode a single column given its ChType.
@@ -2446,11 +2630,11 @@ fn read_array_offsets(
 ///
 /// - [`decode_column`] calls it for a normal column, passing the null map it
 ///   decoded for a `Nullable(T)` (`None` for a non-nullable column).
-/// - [`decode_low_cardinality_dictionary`] calls it for a `LowCardinality(T)`
-///   dictionary. The dictionary values are the inner type serialized with plain
-///   `serializeBinaryBulk`, the same body bytes as a normal column of T, with no
-///   state prefix and no null map (nullability is the index-0 sentinel in the
-///   index stream), so it passes `validity: None`.
+/// - [`decode_low_cardinality_into`] calls it for a `LowCardinality(T)`
+///   dictionary when initializing a fresh column. The dictionary values are the
+///   inner type serialized with plain `serializeBinaryBulk`, the same body bytes
+///   as a normal column of T, with no state prefix and no null map (nullability
+///   is the index-0 sentinel in the index stream), so it passes `validity: None`.
 ///
 /// `inner_type` is always a concrete type: `Nullable` and `LowCardinality` are
 /// unwrapped by the callers and only appear here as `unreachable!` arms.
@@ -3209,6 +3393,66 @@ pub fn decode_next_block_binary_types(
     decode_next_block_with_settings(reader, &DecodeSettings::binary(options))
 }
 
+/// Decode one Native block into `batch`, reusing its column and validity
+/// allocations in place when column shapes match.
+///
+/// Outcome contract:
+/// - `Ok(false)`: clean end-of-stream at a block boundary (`reader.remaining() == 0`).
+///   `batch` is left completely unchanged, preserving both its data and its
+///   backing buffer capacities.
+/// - `Ok(true)`: one complete block was decoded into `batch`, advancing `reader`
+///   past that block.
+/// - `Err(_)`: decoding failed; `batch` is reset to `ColBatch::default()` (0
+///   fields, 0 columns, 0 rows, safe for Arrow FFI export and `encode_block`),
+///   and `reader` may have advanced.
+pub fn decode_next_block_into(
+    reader: &mut ByteReader,
+    options: &DecodeOptions,
+    batch: &mut ColBatch,
+) -> Result<bool, DecodeError> {
+    decode_next_block_into_with_settings(reader, &DecodeSettings::text(options), batch)
+}
+
+/// Binary-type-header counterpart of [`decode_next_block_into`].
+///
+/// Shares the same outcome contract:
+/// - `Ok(false)` on a clean block-boundary EOF leaves `batch` unchanged.
+/// - `Ok(true)` writes the decoded block into `batch`.
+/// - `Err(_)` resets `batch` to `ColBatch::default()` and `reader` may have
+///   advanced.
+pub fn decode_next_block_binary_types_into(
+    reader: &mut ByteReader,
+    options: &DecodeOptions,
+    batch: &mut ColBatch,
+) -> Result<bool, DecodeError> {
+    decode_next_block_into_with_settings(reader, &DecodeSettings::binary(options), batch)
+}
+
+fn decode_next_block_into_with_settings(
+    reader: &mut ByteReader,
+    options: &DecodeSettings,
+    batch: &mut ColBatch,
+) -> Result<bool, DecodeError> {
+    if let Err(err) = ensure_supported_protocol_revision(options.protocol_revision) {
+        *batch = ColBatch::default();
+        return Err(err);
+    }
+    if reader.remaining() == 0 {
+        return Ok(false);
+    }
+
+    // Move `batch` out immediately so any error path below leaves `*batch` as
+    // a canonical empty `ColBatch::default()`.
+    let old = std::mem::take(batch);
+    let Some((num_cols, num_rows)) = read_block_counts(reader, options.protocol_revision)? else {
+        unreachable!("read_block_counts returns Ok(None) only when reader.remaining() == 0");
+    };
+
+    let completed = decode_block_body_into(reader, options, num_cols, num_rows, old)?;
+    *batch = completed;
+    Ok(true)
+}
+
 fn decode_next_block_with_settings(
     reader: &mut ByteReader,
     options: &DecodeSettings,
@@ -3484,7 +3728,7 @@ fn scan_column_header_state(
 /// It recurses through container/wrapper types so a forbidden `LowCardinality`
 /// inner nested inside an `Array` (e.g. `Array(LowCardinality(Decimal(9, 4)))`) is
 /// rejected regardless of row count. A row-bearing block rejects it in
-/// `decode_low_cardinality_dictionary`, but the zero-row `empty_column` path
+/// `decode_low_cardinality_into`, but the zero-row `empty_column` path
 /// recurses past the array without consulting the allowlist, so the two would
 /// disagree without this recursion. The recursion is bounded: it runs only after
 /// [`parse_ch_type`] succeeds, and that parser caps nesting at
@@ -3607,6 +3851,802 @@ fn decode_block_body(
 
     let schema = Schema::new(fields);
     Ok(ColBatch::new(schema, columns, num_rows))
+}
+
+/// Fast-path check for a repeated top-level textual column header whose name
+/// and canonical parameterless leaf `ChType` match `old_field` byte-for-byte.
+///
+/// Returns `Ok(true)` after advancing `reader` past the header (including the
+/// custom-serialization marker at revision >= 54454) and running
+/// [`validate_header_type`]. Returns `Ok(false)` with `reader` untouched on any
+/// mismatch, non-leaf type, binary-type mode, or incomplete name/type slice so
+/// the caller runs [`read_column_header`] from the exact column header start.
+fn try_reuse_leaf_column_header(
+    reader: &mut ByteReader,
+    options: &DecodeSettings,
+    old_field: &Field,
+) -> Result<bool, DecodeError> {
+    if options.types_in_binary_format {
+        return Ok(false);
+    }
+    let Some(expected_type_name) = old_field.ch_type.canonical_leaf_type_name() else {
+        return Ok(false);
+    };
+
+    let matched: Option<usize> = (|| {
+        let mut probe = ByteReader::new(reader.remaining_slice());
+        let name_len = usize::try_from(probe.read_varint().ok()?).ok()?;
+        let name_bytes = probe.read_slice(name_len).ok()?;
+        if name_bytes != old_field.name.as_bytes() {
+            return None;
+        }
+        let type_len = usize::try_from(probe.read_varint().ok()?).ok()?;
+        let type_bytes = probe.read_slice(type_len).ok()?;
+        if type_bytes != expected_type_name.as_bytes() {
+            return None;
+        }
+        Some(probe.position())
+    })();
+
+    let Some(consumed) = matched else {
+        return Ok(false);
+    };
+
+    reader.skip(consumed)?;
+    if options.protocol_revision >= DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+        let marker = reader.read_u8()?;
+        if marker != 0 {
+            return Err(DecodeError::UnsupportedSerialization {
+                column: old_field.name.clone(),
+                serialization_byte: marker,
+            });
+        }
+    }
+    validate_header_type(&old_field.name, &old_field.ch_type)?;
+    Ok(true)
+}
+
+fn decode_block_body_into(
+    reader: &mut ByteReader,
+    options: &DecodeSettings,
+    num_cols: usize,
+    num_rows: usize,
+    old: ColBatch,
+) -> Result<ColBatch, DecodeError> {
+    let mut allocation_budget = AllocationBudget::new(options.max_synthetic_allocation_bytes);
+    check_header_count(num_cols, "column count", reader)?;
+
+    let mut fields = old.schema.fields;
+    let mut columns = old.columns;
+    fields.truncate(num_cols);
+    columns.truncate(num_cols);
+
+    let col_capacity = reader.capacity_for(num_cols, 2);
+    if fields.capacity() < col_capacity {
+        fields.reserve(col_capacity - fields.len());
+    }
+    if columns.capacity() < col_capacity {
+        columns.reserve(col_capacity - columns.len());
+    }
+
+    for col_idx in 0..num_cols {
+        if let Some(field_slot) = fields.get_mut(col_idx) {
+            if !try_reuse_leaf_column_header(reader, options, field_slot)? {
+                let (col_name, ch_type) = read_column_header(reader, options, |_| {})?;
+                *field_slot = Field {
+                    name: col_name,
+                    ch_type,
+                };
+            }
+        } else {
+            let (col_name, ch_type) = read_column_header(reader, options, |_| {})?;
+            fields.push(Field {
+                name: col_name,
+                ch_type,
+            });
+        }
+
+        let field = &fields[col_idx];
+        if num_rows == 0 {
+            if let Some(col_slot) = columns.get_mut(col_idx) {
+                reset_column_to_empty(col_slot, &field.ch_type);
+            } else {
+                columns.push(empty_column(&field.ch_type));
+            }
+        } else {
+            if has_min_one_byte_per_row(&field.ch_type) {
+                check_header_count(num_rows, "row count", reader)?;
+            }
+            if let Some(col_slot) = columns.get_mut(col_idx) {
+                decode_column_into(
+                    reader,
+                    &field.ch_type,
+                    num_rows,
+                    &field.name,
+                    options,
+                    &mut allocation_budget,
+                    col_slot,
+                )?;
+            } else {
+                columns.push(decode_column(
+                    reader,
+                    &field.ch_type,
+                    num_rows,
+                    &field.name,
+                    options,
+                    &mut allocation_budget,
+                )?);
+            }
+        }
+    }
+
+    Ok(ColBatch::new(Schema::new(fields), columns, num_rows))
+}
+
+/// Reset `col` in place to the exact zero-row state [`empty_column`] produces
+/// for `ch_type`, preserving backing buffer capacities when physical variants
+/// match.
+fn reset_column_to_empty(col: &mut Column, ch_type: &ChType) {
+    if let Some(under) = ch_type.physical_delegate_ref() {
+        reset_column_to_empty(col, under.as_ref());
+        return;
+    }
+    let (nullable, inner) = match ch_type {
+        ChType::Nullable(inner) => (true, inner.as_ref()),
+        other => (false, other),
+    };
+    let resolved = inner.resolved_physical_delegate_ref();
+    let inner = resolved.as_deref().unwrap_or(inner);
+
+    match (inner, &mut *col) {
+        (ChType::Nothing, Column::Nothing(c)) => {
+            c.len = 0;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Bool, Column::Bool(c)) => {
+            c.bitmap.clear();
+            c.len = 0;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Int8, Column::Int8(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Int16, Column::Int16(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Int32, Column::Int32(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Int64, Column::Int64(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::UInt8, Column::UInt8(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::UInt16, Column::UInt16(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::UInt32, Column::UInt32(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::UInt64, Column::UInt64(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Float32, Column::Float32(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Float64, Column::Float64(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::BFloat16, Column::BFloat16(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Date, Column::Date(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Date32, Column::Date32(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::DateTime { .. }, Column::DateTime(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::DateTime64 { .. }, Column::DateTime64(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Time, Column::Time(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Time64 { .. }, Column::Time64(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Interval(_), Column::Interval(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Ipv4, Column::Ipv4(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Enum8 { .. }, Column::Enum8(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Enum16 { .. }, Column::Enum16(c)) => {
+            c.values.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::String, Column::Utf8(c)) => {
+            c.offsets.clear();
+            c.offsets.push(0);
+            c.data.clear();
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::AggregateFunction { .. }, Column::AggregateState(c)) if !nullable => {
+            c.offsets.clear();
+            c.offsets.push(0);
+            c.data.clear();
+        }
+        (ChType::FixedString(width), Column::FixedBinary(c)) => {
+            c.data.clear();
+            c.width = *width;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Ipv6, Column::Ipv6(c)) => {
+            c.data.clear();
+            c.width = 16;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Uuid, Column::Uuid(c)) => {
+            c.data.clear();
+            c.width = 16;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Int128, Column::Int128(c)) => {
+            c.data.clear();
+            c.width = 16;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::UInt128, Column::UInt128(c)) => {
+            c.data.clear();
+            c.width = 16;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::Int256, Column::Int256(c)) => {
+            c.data.clear();
+            c.width = 32;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::UInt256, Column::UInt256(c)) => {
+            c.data.clear();
+            c.width = 32;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (
+            ChType::Decimal {
+                precision,
+                scale,
+                bits,
+            },
+            Column::Decimal(c),
+        ) => {
+            c.data.clear();
+            c.width = (*bits / 8) as usize;
+            c.precision = *precision;
+            c.scale = *scale;
+            reset_validity_empty(&mut c.validity, nullable);
+        }
+        (ChType::LowCardinality(lc_inner), Column::Dictionary(c)) if !nullable => {
+            let (nullable_inner, dict_value_type) = low_cardinality_dict_value_type(lc_inner);
+            c.indices.clear();
+            reset_validity_empty(&mut c.validity, nullable_inner);
+            reset_column_to_empty(&mut c.values, dict_value_type);
+        }
+        (ChType::Array(array_inner), Column::Array(c)) if !nullable => {
+            c.offsets.clear();
+            c.offsets.push(0);
+            reset_column_to_empty(&mut c.values, array_inner);
+        }
+        (ChType::Tuple(elements), Column::Tuple(c)) => {
+            c.len = 0;
+            reset_validity_empty(&mut c.validity, nullable);
+            c.fields.truncate(elements.len());
+            for (i, (_, elem_type)) in elements.iter().enumerate() {
+                if let Some(field_col) = c.fields.get_mut(i) {
+                    reset_column_to_empty(field_col, elem_type);
+                } else {
+                    c.fields.push(empty_column(elem_type));
+                }
+            }
+        }
+        (ChType::Map(key, value), Column::Map(c)) if !nullable => {
+            c.offsets.clear();
+            c.offsets.push(0);
+            if let Column::Tuple(entries) = c.entries.as_mut() {
+                if entries.fields.len() == 2 {
+                    entries.len = 0;
+                    entries.validity = None;
+                    reset_column_to_empty(&mut entries.fields[0], key);
+                    reset_column_to_empty(&mut entries.fields[1], value);
+                    return;
+                }
+            }
+            *c.entries = build_tuple_column(vec![empty_column(key), empty_column(value)], 0, None);
+        }
+        _ => {
+            *col = empty_column(ch_type);
+        }
+    }
+}
+
+fn decode_column_into(
+    reader: &mut ByteReader,
+    ch_type: &ChType,
+    num_rows: usize,
+    column_name: &str,
+    options: &DecodeSettings,
+    allocation_budget: &mut AllocationBudget,
+    out: &mut Column,
+) -> Result<(), DecodeError> {
+    let mut states = Vec::new();
+    read_state_prefix(reader, ch_type, column_name, options, &mut states, 0)?;
+    let mut state_cursor = 0usize;
+    decode_values_into(
+        reader,
+        ch_type,
+        num_rows,
+        column_name,
+        &states,
+        &mut state_cursor,
+        allocation_budget,
+        out,
+    )?;
+    if state_cursor != states.len() {
+        let reason = "body traversal did not consume every prefix state";
+        return Err(match states.get(state_cursor) {
+            Some(StatePrefix::Json(_)) => invalid_json(column_name, reason),
+            _ => invalid_dynamic(column_name, reason),
+        });
+    }
+    let mut suffix_index = 0usize;
+    read_state_suffix(reader, ch_type, column_name, &states, &mut suffix_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_values_into(
+    reader: &mut ByteReader,
+    ch_type: &ChType,
+    num_rows: usize,
+    column: &str,
+    states: &[StatePrefix],
+    state_cursor: &mut usize,
+    allocation_budget: &mut AllocationBudget,
+    out: &mut Column,
+) -> Result<(), DecodeError> {
+    if let Some(under) = ch_type.physical_delegate_ref() {
+        return decode_values_into(
+            reader,
+            under.as_ref(),
+            num_rows,
+            column,
+            states,
+            state_cursor,
+            allocation_budget,
+            out,
+        );
+    }
+
+    if let ChType::LowCardinality(inner) = ch_type {
+        if num_rows == 0 {
+            reset_column_to_empty(out, ch_type);
+            return Ok(());
+        }
+        return decode_low_cardinality_into(reader, inner, num_rows, column, out);
+    }
+
+    if let ChType::Array(inner) = ch_type {
+        if let Column::Array(arr) = out {
+            arr.offsets.clear();
+            let total_elements =
+                read_array_offsets(reader, num_rows, column, Some(&mut arr.offsets))?;
+            return decode_values_into(
+                reader,
+                inner,
+                total_elements,
+                column,
+                states,
+                state_cursor,
+                allocation_budget,
+                &mut arr.values,
+            );
+        }
+        *out = decode_array(
+            reader,
+            inner,
+            num_rows,
+            column,
+            states,
+            state_cursor,
+            allocation_budget,
+        )?;
+        return Ok(());
+    }
+
+    if let ChType::Map(key, value) = ch_type {
+        if let Column::Map(map) = out {
+            map.offsets.clear();
+            let total_entries =
+                read_array_offsets(reader, num_rows, column, Some(&mut map.offsets))?;
+            if let Column::Tuple(entries) = map.entries.as_mut() {
+                if entries.fields.len() == 2 {
+                    entries.validity = None;
+                    let [keys_col, values_col] = entries.fields.as_mut_slice() else {
+                        unreachable!("checked len == 2");
+                    };
+                    decode_values_into(
+                        reader,
+                        key,
+                        total_entries,
+                        column,
+                        states,
+                        state_cursor,
+                        allocation_budget,
+                        keys_col,
+                    )?;
+                    decode_values_into(
+                        reader,
+                        value,
+                        total_entries,
+                        column,
+                        states,
+                        state_cursor,
+                        allocation_budget,
+                        values_col,
+                    )?;
+                    entries.len = total_entries;
+                    return Ok(());
+                }
+            }
+            let keys = decode_values(
+                reader,
+                key,
+                total_entries,
+                column,
+                states,
+                state_cursor,
+                allocation_budget,
+            )?;
+            let values = decode_values(
+                reader,
+                value,
+                total_entries,
+                column,
+                states,
+                state_cursor,
+                allocation_budget,
+            )?;
+            *map.entries = build_tuple_column(vec![keys, values], total_entries, None);
+            return Ok(());
+        }
+        *out = decode_map(
+            reader,
+            key,
+            value,
+            num_rows,
+            column,
+            states,
+            state_cursor,
+            allocation_budget,
+        )?;
+        return Ok(());
+    }
+
+    if let ChType::Variant(alternatives) = ch_type {
+        *out = decode_variant(
+            reader,
+            alternatives,
+            num_rows,
+            column,
+            states,
+            state_cursor,
+            allocation_budget,
+        )?;
+        return Ok(());
+    }
+
+    if matches!(ch_type, ChType::Dynamic { .. }) {
+        let state = next_dynamic_state(states, state_cursor, column)?;
+        *out = decode_dynamic(
+            reader,
+            state,
+            num_rows,
+            column,
+            states,
+            state_cursor,
+            allocation_budget,
+        )?;
+        return Ok(());
+    }
+
+    let (nullable, inner) = match ch_type {
+        ChType::Nullable(inner) => (true, inner.as_ref()),
+        other => (false, other),
+    };
+    let delegate = inner.resolved_physical_delegate_ref();
+    let inner = delegate.as_deref().unwrap_or(inner);
+
+    if let ChType::Tuple(elements) = inner {
+        if let Column::Tuple(tup) = out {
+            decode_null_map_into(reader, num_rows, nullable, &mut tup.validity)?;
+            if elements.is_empty() {
+                reader.skip(num_rows)?;
+                tup.fields.clear();
+                tup.len = num_rows;
+                return Ok(());
+            }
+            tup.fields.truncate(elements.len());
+            for (i, (_, element_type)) in elements.iter().enumerate() {
+                if let Some(field_col) = tup.fields.get_mut(i) {
+                    decode_values_into(
+                        reader,
+                        element_type,
+                        num_rows,
+                        column,
+                        states,
+                        state_cursor,
+                        allocation_budget,
+                        field_col,
+                    )?;
+                    if field_col.len() != num_rows {
+                        return Err(DecodeError::InvalidTuple {
+                            column: column.to_string(),
+                            reason: "element column length disagrees with the block row count",
+                        });
+                    }
+                } else {
+                    let element = decode_values(
+                        reader,
+                        element_type,
+                        num_rows,
+                        column,
+                        states,
+                        state_cursor,
+                        allocation_budget,
+                    )?;
+                    if element.len() != num_rows {
+                        return Err(DecodeError::InvalidTuple {
+                            column: column.to_string(),
+                            reason: "element column length disagrees with the block row count",
+                        });
+                    }
+                    tup.fields.push(element);
+                }
+            }
+            tup.len = num_rows;
+            return Ok(());
+        }
+        let validity = if nullable {
+            Some(decode_null_map(reader, num_rows)?)
+        } else {
+            None
+        };
+        *out = decode_tuple(
+            reader,
+            elements,
+            num_rows,
+            column,
+            validity,
+            states,
+            state_cursor,
+            allocation_budget,
+        )?;
+        return Ok(());
+    }
+
+    if let ChType::Json { .. } = inner {
+        let validity = if nullable {
+            Some(decode_null_map(reader, num_rows)?)
+        } else {
+            None
+        };
+        *out = decode_json(
+            reader,
+            inner,
+            num_rows,
+            column,
+            validity,
+            states,
+            state_cursor,
+            allocation_budget,
+        )?;
+        return Ok(());
+    }
+
+    decode_leaf_into(reader, inner, num_rows, nullable, out)
+}
+
+fn decode_leaf_into(
+    reader: &mut ByteReader,
+    inner_type: &ChType,
+    num_rows: usize,
+    nullable: bool,
+    out: &mut Column,
+) -> Result<(), DecodeError> {
+    match (inner_type, &mut *out) {
+        (ChType::Nothing, Column::Nothing(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            reader.skip(num_rows)?;
+            c.len = num_rows;
+        }
+        (ChType::Bool, Column::Bool(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            let wire_bytes = reader.read_slice(num_rows)?;
+            c.fill_from_wire_bytes(wire_bytes);
+        }
+        (ChType::Int8, Column::Int8(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i8, &mut c.values);
+        }
+        (ChType::Int16, Column::Int16(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i16, &mut c.values);
+        }
+        (ChType::Int32, Column::Int32(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i32, &mut c.values);
+        }
+        (ChType::Int64, Column::Int64(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i64, &mut c.values);
+        }
+        (ChType::UInt8, Column::UInt8(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u8, &mut c.values);
+        }
+        (ChType::UInt16, Column::UInt16(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u16, &mut c.values);
+        }
+        (ChType::UInt32, Column::UInt32(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u32, &mut c.values);
+        }
+        (ChType::UInt64, Column::UInt64(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u64, &mut c.values);
+        }
+        (ChType::Float32, Column::Float32(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, f32, &mut c.values);
+        }
+        (ChType::Float64, Column::Float64(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, f64, &mut c.values);
+        }
+        (ChType::BFloat16, Column::BFloat16(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_bfloat16_data_into(reader, num_rows, &mut c.values)?;
+        }
+        (ChType::Date, Column::Date(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u16, &mut c.values);
+        }
+        (ChType::Date32, Column::Date32(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i32, &mut c.values);
+        }
+        (ChType::DateTime { .. }, Column::DateTime(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u32, &mut c.values);
+        }
+        (ChType::DateTime64 { .. }, Column::DateTime64(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i64, &mut c.values);
+        }
+        (ChType::Time, Column::Time(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i32, &mut c.values);
+        }
+        (ChType::Time64 { .. }, Column::Time64(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i64, &mut c.values);
+        }
+        (ChType::Interval(_), Column::Interval(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i64, &mut c.values);
+        }
+        (ChType::Ipv4, Column::Ipv4(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, u32, &mut c.values);
+        }
+        (ChType::Enum8 { .. }, Column::Enum8(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i8, &mut c.values);
+        }
+        (ChType::Enum16 { .. }, Column::Enum16(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_primitive_into!(reader, num_rows, i16, &mut c.values);
+        }
+        (ChType::String, Column::Utf8(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_string_data_into(reader, num_rows, &mut c.offsets, &mut c.data)?;
+        }
+        (ChType::FixedString(width), Column::FixedBinary(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, *width, &mut c.data)?;
+            c.width = *width;
+        }
+        (ChType::Ipv6, Column::Ipv6(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, 16, &mut c.data)?;
+            c.width = 16;
+        }
+        (ChType::Uuid, Column::Uuid(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, 16, &mut c.data)?;
+            c.width = 16;
+        }
+        (ChType::Int128, Column::Int128(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, 16, &mut c.data)?;
+            c.width = 16;
+        }
+        (ChType::UInt128, Column::UInt128(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, 16, &mut c.data)?;
+            c.width = 16;
+        }
+        (ChType::Int256, Column::Int256(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, 32, &mut c.data)?;
+            c.width = 32;
+        }
+        (ChType::UInt256, Column::UInt256(c)) => {
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, 32, &mut c.data)?;
+            c.width = 32;
+        }
+        (
+            ChType::Decimal {
+                precision,
+                scale,
+                bits,
+            },
+            Column::Decimal(c),
+        ) => {
+            let width = (*bits / 8) as usize;
+            decode_null_map_into(reader, num_rows, nullable, &mut c.validity)?;
+            decode_fixed_binary_data_into(reader, num_rows, width, &mut c.data)?;
+            c.width = width;
+            c.precision = *precision;
+            c.scale = *scale;
+        }
+        _ => {
+            let validity = if nullable {
+                Some(decode_null_map(reader, num_rows)?)
+            } else {
+                None
+            };
+            *out = decode_column_body(reader, inner_type, num_rows, validity)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether every non-empty block of `ch_type` writes at least one byte per row,
@@ -5162,7 +6202,7 @@ fn scan_resumable_body(
                     });
                 }
                 if num_rows.checked_mul(index_width).is_none() {
-                    // Same overflow report `decode_low_cardinality_indices`
+                    // Same overflow report `decode_low_cardinality_indices_into`
                     // gives; the bytes for it can never arrive.
                     state.tasks.push(BodyScanTask::LowCardinalityRows {
                         num_rows,
@@ -5510,7 +6550,7 @@ fn max_raw_low_cardinality_index(raw: &[u8], index_width: usize) -> u64 {
 }
 
 /// Validate a run of whole `LowCardinality` indexes the way
-/// [`decode_low_cardinality_indices`] does: every index must point inside the
+/// [`decode_low_cardinality_indices_into`] does: every index must point inside the
 /// block dictionary and a non-sentinel index must fit i32. The common all-valid
 /// case is one branch-free max reduction; only a run that fails it is re-walked
 /// row by row to report the decode's first error exactly.
@@ -6338,12 +7378,7 @@ fn skip_column_body(
         ChType::Int128 | ChType::UInt128 => reader.skip(num_rows.saturating_mul(16))?,
         ChType::Int256 | ChType::UInt256 => reader.skip(num_rows.saturating_mul(32))?,
         ChType::String => {
-            let mut offset = 0i32;
-            for _ in 0..num_rows {
-                let len = varint_usize(reader.read_varint()?, "String value length")?;
-                offset = next_string_offset(offset, len)?;
-                reader.skip(len)?;
-            }
+            scan_string_data(reader, num_rows, 0)?;
         }
         // Aggregate states have no outer length. Walk the run through the same
         // boundary-only codec materializing decode uses (via

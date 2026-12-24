@@ -7,6 +7,34 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- Add `Default` on `Schema` and `ColBatch`.
+- Add `native::decode::decode_next_block_into` and
+  `decode_next_block_binary_types_into` to decode one Native block into an
+  existing `ColBatch`, reusing column and validity allocations across blocks
+  with matching column shapes. Clean EOF leaves the batch unchanged; errors
+  reset it to `ColBatch::default()`.
+- Add `native::encode::encode_block_into`, `encode_block_binary_types_into`,
+  `prepare_encode_block`, `prepare_encode_block_binary_types`,
+  `PreparedBlock`, `encoded_block_len`, and `encoded_block_len_binary_types`.
+  `encode_block` and `encode_chunked` now compute exact wire lengths before
+  writing so output buffers are sized once without reallocation slack.
+- Derive `Debug` and `Clone` on `EncodeOptions`.
+- `ch-tcp-proto`: add `Connection::insert_block` and
+  `InsertBlockError::Encode`. Uncompressed uploads encode a `ColBatch`
+  directly into the outbound packet queue after pre-checking its exact wire
+  length against `max_block_bytes`; compressed uploads reuse a bounded
+  internal scratch buffer before LZ4 framing.
+- `ch-tcp-proto`: add `Connection::recycle_block` to return consumed
+  `Event::Data` buffers for reuse across blocks and consecutive queries, and
+  `Connection::swap_output` to exchange queued output with a caller-owned
+  `Vec<u8>` without reallocating.
+- `ch-tcp-proto`: borrow complete single-chunk inbound compression frames in
+  place without copying into frame scratch, preserve warm frame scratch across
+  uncompressed telemetry packets, use the previous Data block length to size
+  fragmented and multi-frame Data buffers, cap idle retained buffers (16 MiB
+  for block, insert, and swapped output buffers; 2 MiB for frame scratch), and
+  release them on terminal state transitions.
+
 ## v0.3.6
 
 - Render `JSON(SKIP skip)` with a bare path, matching ClickHouse's Variant

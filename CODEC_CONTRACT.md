@@ -152,12 +152,14 @@ Log, ProfileEvents, TableColumns, and scalar packets remain raw.
 `sendTableColumns` in `src/Server/TCPHandler.cpp` gate compressed metadata
 at `DBMS_MIN_REVISION_WITH_COMPRESSED_LOGS_PROFILE_EVENTS_COLUMNS`, revision
 54481 in `src/Core/ProtocolDefines.h`. These are confirmed at
-`v26.8.1.2041-lts`. The engine keeps one compressed frame and one plaintext
-Native block buffer. Before decompression it compares the frame's compressed
-size and plaintext size separately against the remaining `max_block_bytes`
-budget. It runs the resumable block scanner on the plaintext and enforces
-`finish_block` at completion. A corrupt frame fails the connection with
-`ProtocolError::Compression`.
+`v26.8.1.2041-lts`. The engine decompresses a complete compressed frame directly from the `feed`
+input slice; a frame split across `feed` calls accumulates in a reusable
+compressed-frame scratch buffer that is capped when idle, alongside one
+plaintext Native block buffer. Before decompression it compares the frame's
+compressed size and plaintext size separately against the remaining
+`max_block_bytes` budget. It runs the resumable block scanner on the plaintext
+and enforces `finish_block` at completion. A corrupt frame fails the connection
+with `ProtocolError::Compression`.
 
 The compression flag is sent on every Query. The empty client Data block
 after Query is LZ4-framed too, as required by `TCPHandler::initBlockInput`
@@ -370,9 +372,18 @@ payload.
 
 ### How the decoder reads this
 
-`decode_next_block` in `src/native/decode/mod.rs`, driven by
+`decode_next_block` and `decode_next_block_into` in `src/native/decode/mod.rs`
+(plus their `*_binary_types` counterparts), driven by
 `DecodeOptions.protocol_revision`:
 
+- `decode_next_block` and `decode_next_block_binary_types` return
+  `Ok(Some(ColBatch))` for a decoded block or `Ok(None)` at a clean
+  block-boundary EOF.
+- `decode_next_block_into` and `decode_next_block_binary_types_into` decode
+  into a caller-supplied `&mut ColBatch`, reusing its column and validity
+  allocations when column shapes match: `Ok(true)` writes the decoded block,
+  `Ok(false)` at a clean block-boundary EOF leaves `batch` unchanged, and `Err`
+  resets `batch` to `ColBatch::default()`.
 - When `protocol_revision > 0`, it parses the block info preamble by field
   number until the 0 terminator (`read_block_info`), reading the known fields and
   discarding their values. This is revision independent: the 8-byte two-field
@@ -2927,13 +2938,25 @@ revision-0 read path in `NativeFormat.cpp` in `src/Processors/Formats/Impl/`.
 
 - `encode_block(&ColBatch, &EncodeOptions) -> Result<Vec<u8>, EncodeError>`
   produces one standalone Native block.
+- `encode_block_into(&ColBatch, &EncodeOptions, &mut Vec<u8>) -> Result<(), EncodeError>`
+  appends one framed Native block to `out`, pre-reserving its exact byte length
+  and preserving existing bytes in `out` on both `Ok` and `Err`.
+- `encoded_block_len(&ColBatch, &EncodeOptions) -> Result<usize, EncodeError>`
+  validates the batch and returns its exact encoded byte length without writing
+  bytes.
+- `prepare_encode_block(&ColBatch, &EncodeOptions) -> Result<PreparedBlock<'_>, EncodeError>`
+  validates the batch and computes its exact byte length once, returning a
+  `PreparedBlock` whose `encoded_len` can be checked before writing the block
+  in a single pass via `PreparedBlock::encode_into`.
 - `encode_chunked(&ChunkedBatch, &EncodeOptions) -> Result<Vec<u8>, EncodeError>`
   produces one block per chunk, in chunk order, concatenated. It validates every
   chunk (including that each chunk's schema equals the batch schema) before
   writing any bytes, so a rejected `ChunkedBatch` leaves no partial stream.
-- `encode_block_binary_types` and `encode_chunked_binary_types` are the same
-  operations with outer headers and Dynamic tables written as binary data-type
-  descriptors. Decode exposes the matching `decode_*_binary_types` functions.
+- `encode_block_binary_types`, `encode_block_binary_types_into`,
+  `encoded_block_len_binary_types`, `prepare_encode_block_binary_types`, and
+  `encode_chunked_binary_types` are the same operations with outer headers and
+  Dynamic tables written as binary data-type descriptors. Decode exposes the
+  matching `decode_*_binary_types` functions.
 - `EncodeOptions` has two fields. `protocol_revision: u64` mirrors
   `DecodeOptions.protocol_revision`, see "Encode framing" below.
   `flattened_dynamic: bool` picks the layout for a Dynamic column without a

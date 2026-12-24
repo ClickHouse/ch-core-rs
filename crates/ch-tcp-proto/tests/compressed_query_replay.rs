@@ -380,3 +380,38 @@ fn compressed_exception_and_cancel_leave_connection_reusable() {
     assert!(matches!(events.last(), Some(Event::EndOfStream)));
     assert_eq!(connection.state(), State::Ready);
 }
+
+#[test]
+fn compressed_captures_decode_into_reused_batch_with_recycled_blocks() {
+    use ch_core_rs::batch::ColBatch;
+    use ch_core_rs::native::decode::decode_next_block_into;
+    use ch_core_rs::native::varint::ByteReader;
+
+    let mut connection = ready();
+    let mut batch = ColBatch::default();
+    let mut options = DecodeOptions::default();
+    options.protocol_revision = 54_460;
+
+    for label in ["lz4_multi", "lz4_large", "none", "zstd"] {
+        let cap = capture(label);
+        for chunk_mode in [usize::MAX, 37] {
+            start(&mut connection, cap);
+            let mut decoded_rows = 0;
+            for chunk in cap.response.chunks(chunk_mode) {
+                connection.feed(chunk).unwrap();
+                while let Some(event) = connection.poll_event() {
+                    if let Event::Data(payload) = event {
+                        let mut reader = ByteReader::new(&payload);
+                        assert!(decode_next_block_into(&mut reader, &options, &mut batch).unwrap());
+                        assert_eq!(reader.remaining(), 0);
+                        decoded_rows += batch.num_rows;
+                        connection.recycle_block(payload);
+                    }
+                }
+            }
+            assert_eq!(connection.state(), State::Ready, "{label} {chunk_mode}");
+            let expected = decode_events(&replay(cap, []), NativeKind::Data).num_rows();
+            assert_eq!(decoded_rows, expected, "{label} {chunk_mode}");
+        }
+    }
+}

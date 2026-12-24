@@ -246,6 +246,11 @@ an empty result.
 Either feed the concatenated payloads to `StreamDecoder`, or decode each
 payload as it arrives. The per-payload form is preferred: `StreamDecoder`
 scans for block boundaries again, while the engine has already found them.
+When a binding materializes or copies each batch before reading the next,
+decode into a reusable `ColBatch::default()` with `decode_next_block_into` and
+return the consumed payload `Vec<u8>` with `Connection::recycle_block` (and
+reuse outbound write buffers after the initial Client Hello via
+`Connection::swap_output`).
 Set `DecodeOptions::protocol_revision` to `Connection::effective_revision()`
 in both cases. `tests/query_replay.rs` runs this function on every capture.
 
@@ -352,8 +357,9 @@ success without waiting for `InsertSchema` or calling `finish_insert`.
 Call `insert(Query::new("INSERT INTO t VALUES"))` on a drained, `Ready`
 connection. This queues the Query and the empty Data block that ends external
 input. You can queue the whole upload in `AwaitingInsertSchema` with
-`insert_data`, then queue the terminator with `finish_insert` after at least
-one block. Send early data only for a statement known to take client blocks.
+`insert_block` or `insert_data`, then queue the terminator with `finish_insert`
+after at least one block. Send early data only for a statement known to take
+client blocks.
 A statement without an upload, such as
 `INSERT ... SELECT`, can be cancelled by it: at v26.8.1.2041-lts
 `TCPHandler::receivePacketsExpectCancel` reads the early Data while the
@@ -369,16 +375,22 @@ metadata as raw bytes before the schema. Drivers may ignore it when supplying
 every requested column. The bytes can contain non-UTF-8 literals and must be
 preserved if parsed. Check `truncated` before parsing the description.
 
-Encode each client batch with core's `native::encode::encode_block`, setting
-`EncodeOptions::protocol_revision` to the connection's `effective_revision()`.
-Pass exactly one complete block to `insert_data(&native)`, then take and flush
-output. The engine scans its boundary without decoding column values and frames
-accepted bytes as a client Data packet. Oversized, malformed, truncated,
-concatenated, and zero-column payloads return `InvalidInsertBlock` without
+Pass a `ColBatch` directly to `insert_block(&batch)` to encode at
+`effective_revision()` straight into the packet queue (or through a bounded
+reusable scratch buffer when compression is enabled). Alternatively, encode a
+batch yourself with core's `native::encode::encode_block` or
+`encode_block_into` at `effective_revision()` and pass one complete block to
+`insert_data(&native)`, then take (or `swap_output`) and flush output. For raw
+bytes, `insert_data` scans the boundary without decoding column values and
+frames accepted bytes as a client Data packet. Oversized, malformed, truncated,
+concatenated, and zero-column inputs return `InvalidInsertBlock` without
 changing the connection state or queued output. `InsertBlockError`
-distinguishes oversize (`TooLarge`), decode errors, truncation, trailing bytes,
-and no-column blocks. Each error level prints only its own message and exposes
-its cause through `source()`, ending at the core `DecodeError`. The caller must
+distinguishes oversize (`TooLarge`), encode errors (`Encode`), scan errors
+(`Decode`), truncation, trailing bytes, Variant member-order mismatches, and
+no-column blocks. For `insert_block`, structural and type validation runs while
+computing the exact encoded byte length before `TooLarge` and `NoColumns`. Each
+error level prints only its own message and exposes its cause through
+`source()`, ending at the core `EncodeError` or `DecodeError`. The caller must
 match names and types to the server's insert schema. The server can reorder
 columns, fill omitted columns, drop unknown columns, and coerce mismatched
 types. A zero-row block with columns is valid upload data and does not end the
@@ -402,8 +414,8 @@ the connection survives:
 - Exception after the schema, including after `finish_insert`: retired. The
   server may have stopped reading inside a block, so the terminator does not
   restore alignment.
-- Exception or EndOfStream before the schema, after early `insert_data`:
-  retired. EndOfStream still means the statement succeeded.
+- Exception or EndOfStream before the schema, after early `insert_block` or
+  `insert_data`: retired. EndOfStream still means the statement succeeded.
 - Exception before the schema, without early data: reusable once all queued
   output has been taken and flushed, subject to the Exception rules under
   Contract. If the initial request is still queued, retired.
@@ -576,7 +588,7 @@ default. Set another cap with `Connection::with_max_block_bytes`; values below
 `MIN_MAX_BLOCK_BYTES`, 1 KiB, are raised to it. The cap applies to every
 block-carrying packet: Data, including the end-of-data marker, Totals,
 Extremes, Log (`send_logs_level`), and ProfileEvents. The same cap limits each
-outbound `insert_data` block. An inbound block over the cap fails the
+outbound `insert_block` and `insert_data` block. An inbound block over the cap fails the
 connection with `NativeBlockTooLarge`, which is always fatal. An outbound
 block over the cap returns `InvalidInsertBlock(InsertBlockError::TooLarge)`
 and leaves state and output unchanged. HTTP has no per-block
@@ -584,16 +596,21 @@ cap, so a low value can reject results HTTP returns: `SELECT
 randomString(1100) FROM numbers(100000)` produces blocks of about 72 MB. Block
 memory in the uncompressed path grows only with bytes actually received, never
 from a declared length, and the block buffer's capacity never exceeds the cap.
-For compressed Data, Totals, and Extremes, the engine buffers one frame at a
-time. Core rejects a declared plaintext size larger than the frame's payload
-can expand to under its codec. The engine then checks the plaintext size
-against the remaining block budget, and the frame length against the
-worst-case compressed size for that budget, before buffering the payload. The
-plaintext buffer grows by each frame's declared size, within that budget,
-before checksum verification. Compressed frame storage is separate from the
-plaintext buffer and holds at most one frame, up to the worst-case compressed
-size of `max_block_bytes`. A malformed frame returns `ProtocolError::Compression` and
-fails the connection. No extra plaintext may remain when a block ends.
+For compressed Data, Totals, and Extremes, a complete frame already in the
+input slice is decompressed directly without copying into frame scratch; only
+frames split across transport reads are buffered one at a time. Core rejects a
+declared plaintext size larger than the frame's payload can expand to under its
+codec. The engine then checks the plaintext size against the remaining block
+budget, and the frame length against the worst-case compressed size for that
+budget, before buffering the payload. The plaintext buffer grows by each
+frame's declared size, within that budget, before checksum verification.
+Compressed frame storage is separate from the plaintext buffer and holds at
+most one frame, up to the worst-case compressed size of `max_block_bytes`.
+Idle recycled Data blocks, compressed INSERT scratch, and swapped output
+buffers are capped at 16 MiB (bounded by `max_block_bytes`), idle frame scratch
+is capped at 2 MiB, and all idle buffers are released when the connection
+enters a terminal state. A malformed frame returns `ProtocolError::Compression`
+and fails the connection. No extra plaintext may remain when a block ends.
 Log, ProfileEvents, and TableColumns remain raw at revision 54460.
 Core's scan-only boundary parser finds the block's exact end without allocating decoded
 columns. Malformed inbound bodies surface as `ProtocolError::Decode` and fail

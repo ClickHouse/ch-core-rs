@@ -1,5 +1,6 @@
 use super::*;
 use ch_core_rs::compression::{compress_lz4_frame, decompress_frame};
+use ch_core_rs::native::encode::encoded_block_len;
 
 const EXCEPTION_FAILED: State = State::Failed(FailureKind::ServerException);
 const PROTOCOL_FAILED: State = State::Failed(FailureKind::Protocol);
@@ -1377,6 +1378,9 @@ fn compressed_impossible_claim_fails_before_reserving() {
         ENGINE_REVISION,
         DEFAULT_MAX_BLOCK_BYTES,
         true,
+        0,
+        Vec::new(),
+        Vec::new(),
     );
     assert!(matches!(progress.step(&[0]), Ok((1, None))));
     assert!(matches!(
@@ -4322,4 +4326,895 @@ fn insert_checks_variant_order_only_after_its_own_insert_schema() {
     let _ = engine.take_output();
     engine.insert_data(&block).unwrap();
     assert_eq!(&engine.take_output()[2..], block);
+}
+
+// ---------------------------------------------------------------------------
+// Memory reuse, compressed frame borrowing, swap_output, and insert_block
+// ---------------------------------------------------------------------------
+
+fn zstd_frame(plaintext: &[u8]) -> Vec<u8> {
+    let payload = ::zstd::bulk::compress(plaintext, 1).unwrap();
+    let mut header = vec![0x90];
+    header.extend_from_slice(&(9 + payload.len() as u32).to_le_bytes());
+    header.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+    header.extend_from_slice(&payload);
+    let hash = cityhash_rs::cityhash_102_128(&header);
+    let mut frame = Vec::with_capacity(16 + header.len());
+    frame.extend_from_slice(&((hash >> 64) as u64).to_le_bytes());
+    frame.extend_from_slice(&(hash as u64).to_le_bytes());
+    frame.extend_from_slice(&header);
+    frame
+}
+
+fn packet_with_frames(packet: u64, frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = vec![packet as u8, 0];
+    for frame in frames {
+        bytes.extend_from_slice(frame);
+    }
+    bytes
+}
+
+fn sample_batch(rows: &[(u64, &str)]) -> ColBatch {
+    use ch_core_rs::column::{Column, PrimitiveColumn, Utf8Column};
+    use ch_core_rs::schema::Schema;
+
+    let mut offsets = vec![0];
+    let mut data = Vec::new();
+    for (_, s) in rows {
+        data.extend_from_slice(s.as_bytes());
+        offsets.push(data.len() as i32);
+    }
+    ColBatch::new(
+        Schema::new(vec![
+            Field {
+                name: "n".into(),
+                ch_type: ChType::UInt64,
+            },
+            Field {
+                name: "s".into(),
+                ch_type: ChType::String,
+            },
+        ]),
+        vec![
+            Column::UInt64(PrimitiveColumn::new(rows.iter().map(|(n, _)| *n).collect())),
+            Column::Utf8(Utf8Column::new(offsets, data)),
+        ],
+        rows.len(),
+    )
+}
+
+#[test]
+fn step_compressed_borrowed_fast_path_avoids_frame_allocation_across_codecs() {
+    let block = framed_string_block_of_len(2048, |i| b"user_1_user_2_"[i % 14]);
+    let lz4 = compress_lz4_frame(&block).unwrap();
+    let none = none_frame(&block);
+    let zstd = zstd_frame(&block);
+    let sentinel = compress_lz4_frame(&framed_empty_block()).unwrap();
+
+    for frame in [lz4, none, zstd] {
+        let mut response = packet_with_frames(SERVER_PACKET_DATA, &[frame]);
+        response.extend_from_slice(&packet_with_frames(
+            SERVER_PACKET_DATA,
+            std::slice::from_ref(&sentinel),
+        ));
+        response.push(SERVER_PACKET_END_OF_STREAM as u8);
+
+        let mut engine = ready_engine().with_compression(true);
+        engine.query(Query::new("SELECT 13")).unwrap();
+        let _ = engine.take_output();
+        engine.feed(&response).unwrap();
+        assert_eq!(engine.frame_buf.capacity(), 0);
+        assert_eq!(
+            events(&mut engine),
+            [Event::Data(block.clone()), Event::EndOfStream]
+        );
+    }
+}
+
+#[test]
+fn step_compressed_handles_every_prefix_split_payload_split_and_trailing_packets() {
+    let first_block = framed_string_block_of_len(1200, |i| (i as u8).wrapping_mul(13));
+    let second_block = framed_int64_block(&[13, 79]);
+    let first_frame = zstd_frame(&first_block);
+    let second_frame = compress_lz4_frame(&second_block).unwrap();
+    let sentinel_frame = none_frame(&framed_empty_block());
+
+    let mut stream = packet_with_frames(SERVER_PACKET_DATA, std::slice::from_ref(&first_frame));
+    let first_packet_len = stream.len();
+    stream.extend_from_slice(&packet_with_frames(SERVER_PACKET_DATA, &[second_frame]));
+    stream.extend_from_slice(&packet_with_frames(SERVER_PACKET_DATA, &[sentinel_frame]));
+    stream.push(SERVER_PACKET_END_OF_STREAM as u8);
+
+    // Split across every prefix byte (1..=24 bytes into the frame), exact 25-byte
+    // prefix, and every payload offset inside the first frame, followed by one
+    // feed carrying the rest of the frame plus two more compressed packets and
+    // EndOfStream.
+    for frame_split in 1..first_frame.len() {
+        let split = 2 + frame_split;
+        assert!(split < first_packet_len);
+        let mut engine = ready_engine().with_compression(true);
+        engine.query(Query::new("SELECT 13")).unwrap();
+        let _ = engine.take_output();
+
+        engine.feed(&stream[..split]).unwrap();
+        assert!(events(&mut engine).is_empty(), "frame_split {frame_split}");
+        engine.feed(&stream[split..]).unwrap();
+        assert_eq!(
+            events(&mut engine),
+            [
+                Event::Data(first_block.clone()),
+                Event::Data(second_block.clone()),
+                Event::EndOfStream,
+            ],
+            "frame_split {frame_split}"
+        );
+        assert_eq!(engine.state(), State::Ready);
+        assert!(
+            engine.frame_buf.capacity() >= first_frame.len(),
+            "warm frame_buf retained after split {frame_split}"
+        );
+    }
+}
+
+#[test]
+fn step_compressed_errors_match_across_borrowed_and_split_paths() {
+    let block = framed_int64_block(&[13, 79]);
+    let limit = MIN_MAX_BLOCK_BYTES;
+
+    // 1. Checksum mismatch.
+    let mut bad_checksum = zstd_frame(&block);
+    bad_checksum[0] ^= 0x01;
+    let packet = packet_with_frames(SERVER_PACKET_DATA, &[bad_checksum]);
+    for split in [None, Some(2 + 10), Some(2 + FRAME_PREFIX_LEN + 2)] {
+        let mut engine = ready_engine().with_compression(true);
+        engine.query(Query::new("SELECT 13")).unwrap();
+        let err = if let Some(at) = split {
+            engine.feed(&packet[..at]).unwrap();
+            engine.feed(&packet[at..]).unwrap_err()
+        } else {
+            engine.feed(&packet).unwrap_err()
+        };
+        assert!(matches!(
+            err,
+            ProtocolError::Compression(CompressionError::ChecksumMismatch { .. })
+        ));
+        assert_eq!(engine.state(), PROTOCOL_FAILED);
+    }
+
+    // 2. Trailing plaintext in final frame.
+    let mut with_trailing = block.clone();
+    with_trailing.extend_from_slice(&[7, 9]);
+    let trailing_packet = packet_with_frames(SERVER_PACKET_DATA, &[zstd_frame(&with_trailing)]);
+    for split in [None, Some(2 + 13), Some(2 + FRAME_PREFIX_LEN + 1)] {
+        let mut engine = ready_engine().with_compression(true);
+        engine.query(Query::new("SELECT 13")).unwrap();
+        let err = if let Some(at) = split {
+            engine.feed(&trailing_packet[..at]).unwrap();
+            engine.feed(&trailing_packet[at..]).unwrap_err()
+        } else {
+            engine.feed(&trailing_packet).unwrap_err()
+        };
+        assert_eq!(
+            err,
+            ProtocolError::Compression(CompressionError::TrailingPlaintext { remaining: 2 })
+        );
+    }
+
+    // 3. Plaintext budget exceeded on fast path vs split prefix.
+    let over_block = framed_string_block_of_len(limit + 1, |_| b'a');
+    let over_packet = packet_with_frames(SERVER_PACKET_DATA, &[zstd_frame(&over_block)]);
+    for split in [None, Some(2 + 12)] {
+        let mut engine = ready_engine()
+            .with_max_block_bytes(limit)
+            .with_compression(true);
+        engine.query(Query::new("SELECT 13")).unwrap();
+        let err = if let Some(at) = split {
+            engine.feed(&over_packet[..at]).unwrap();
+            engine.feed(&over_packet[at..]).unwrap_err()
+        } else {
+            engine.feed(&over_packet).unwrap_err()
+        };
+        assert_eq!(err, ProtocolError::NativeBlockTooLarge { limit });
+    }
+}
+
+#[test]
+fn frame_buf_survives_interleaved_uncompressed_telemetry_and_caps_idle_retention() {
+    let block = framed_string_block_of_len(4096, |i| (i as u8).wrapping_add(13));
+    let frame = compress_lz4_frame(&block).unwrap();
+    let packet = packet_with_frames(SERVER_PACKET_DATA, &[frame]);
+
+    let mut engine = ready_engine().with_compression(true);
+    engine.query(Query::new("SELECT 13")).unwrap();
+    let _ = engine.take_output();
+
+    // Warm `frame_buf` with a split compressed Data packet.
+    let mid = 2 + FRAME_PREFIX_LEN + 5;
+    engine.feed(&packet[..mid]).unwrap();
+    engine.feed(&packet[mid..]).unwrap();
+    assert_eq!(events(&mut engine), [Event::Data(block.clone())]);
+    let warm_cap = engine.frame_buf.capacity();
+    let warm_ptr = engine.frame_buf.as_ptr();
+    assert!(warm_cap >= packet.len() - 2);
+
+    // Interleave raw Log and ProfileEvents packets; neither may overwrite `frame_buf`.
+    let mut telemetry = data_packet(&framed_int64_block(&[13]));
+    telemetry[0] = SERVER_PACKET_LOG as u8;
+    let mut prof = data_packet(&framed_int64_block(&[79]));
+    prof[0] = SERVER_PACKET_PROFILE_EVENTS as u8;
+    engine.feed(&telemetry).unwrap();
+    engine.feed(&prof).unwrap();
+    let _ = events(&mut engine);
+    assert_eq!(engine.frame_buf.capacity(), warm_cap);
+    assert_eq!(engine.frame_buf.as_ptr(), warm_ptr);
+
+    // Feed another compressed Data block on the borrowed fast path plus the
+    // compressed sentinel; `frame_buf` must be returned intact!
+    let sentinel = packet_with_frames(
+        SERVER_PACKET_DATA,
+        &[compress_lz4_frame(&framed_empty_block()).unwrap()],
+    );
+    engine.feed(&packet).unwrap();
+    engine.feed(&sentinel).unwrap();
+    engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+    assert_eq!(
+        events(&mut engine),
+        [Event::Data(block), Event::EndOfStream]
+    );
+    assert_eq!(engine.frame_buf.capacity(), warm_cap);
+    assert_eq!(engine.frame_buf.as_ptr(), warm_ptr);
+
+    // A split compressed frame larger than RETAINED_FRAME_CAP (2 MiB) is
+    // dropped on completion rather than kept idle.
+    let huge_block = framed_string_block(RETAINED_FRAME_CAP + 64 * 1024);
+    let huge_none = packet_with_frames(SERVER_PACKET_DATA, &[none_frame(&huge_block)]);
+    engine.query(Query::new("SELECT 79")).unwrap();
+    let _ = engine.take_output();
+    engine.feed(&huge_none[..1024]).unwrap();
+    engine.feed(&huge_none[1024..]).unwrap();
+    let [Event::Data(decoded)]: [Event; 1] = events(&mut engine).try_into().unwrap() else {
+        panic!("expected Data");
+    };
+    assert_eq!(decoded.len(), huge_block.len());
+    assert_eq!(engine.frame_buf.capacity(), 0);
+}
+
+#[test]
+fn recycle_block_reuses_capacity_across_blocks_and_queries_via_sentinel() {
+    let block_a = framed_string_block(32 * 1024);
+    let mut block_b = framed_string_block(8 * 1024);
+    let tail_start = block_b.len() - 8 * 1024;
+    block_b[tail_start..].fill(b'b');
+    let packet_a = data_packet(&block_a);
+    let packet_b = data_packet(&block_b);
+    let sentinel = data_packet(&framed_empty_block());
+
+    let mut engine = ready_engine();
+    engine.query(Query::new("SELECT 13")).unwrap();
+    let _ = engine.take_output();
+
+    // First block allocates; caller recycles it.
+    engine.feed(&packet_a).unwrap();
+    let Some(Event::Data(first_buf)) = engine.poll_event() else {
+        panic!("expected first Data");
+    };
+    let recycled_ptr = first_buf.as_ptr();
+    let recycled_cap = first_buf.capacity();
+    assert!(recycled_cap >= block_a.len());
+    engine.recycle_block(first_buf);
+    assert_eq!(engine.recycled_block.capacity(), recycled_cap);
+    assert_eq!(engine.recycled_block.as_ptr(), recycled_ptr);
+
+    // Smaller tail block reuses the exact buffer and does NOT shrink_to_fit it!
+    engine.feed(&packet_b).unwrap();
+    let Some(Event::Data(second_buf)) = engine.poll_event() else {
+        panic!("expected second Data");
+    };
+    assert_eq!(second_buf.as_ptr(), recycled_ptr);
+    assert_eq!(second_buf.capacity(), recycled_cap);
+    engine.recycle_block(second_buf);
+
+    // Filtered TCP Data sentinel consumes `recycled_block`, preserves its
+    // capacity, and automatically returns it to `engine.recycled_block`!
+    engine.feed(&sentinel).unwrap();
+    engine.feed(&[SERVER_PACKET_END_OF_STREAM as u8]).unwrap();
+    assert_eq!(events(&mut engine), [Event::EndOfStream]);
+    assert_eq!(engine.last_data_block_len, 0);
+    assert_eq!(engine.recycled_block.capacity(), recycled_cap);
+    assert_eq!(engine.recycled_block.as_ptr(), recycled_ptr);
+
+    // Consecutive query immediately reuses that buffer on its first Data block.
+    engine.query(Query::new("SELECT 79")).unwrap();
+    let _ = engine.take_output();
+    engine.feed(&packet_a).unwrap();
+    let Some(Event::Data(next_query_buf)) = engine.poll_event() else {
+        panic!("expected Data in second query");
+    };
+    assert_eq!(next_query_buf.as_ptr(), recycled_ptr);
+    assert_eq!(next_query_buf.capacity(), recycled_cap);
+}
+
+#[test]
+fn step_plain_recycled_buffer_near_limit_never_exceeds_max_block_bytes() {
+    let limit = 2048;
+    let block = framed_string_block_of_len(1900, |_| b'x');
+    let packet = data_packet(&block);
+
+    // Test both single-chunk complete path (`previous == 0`) and fragmented path
+    // when a recycled buffer of capacity 1500 would double to 3000 > 2048 if
+    // bare `extend_from_slice` were used.
+    for split in [None, Some(2 + 400)] {
+        let mut engine = ready_engine().with_max_block_bytes(limit);
+        let mut donated = Vec::with_capacity(1500);
+        donated.extend_from_slice(&[1, 2, 3]);
+        let donated_cap = donated.capacity();
+        assert!(donated_cap >= 1500 && donated_cap < block.len());
+        engine.recycle_block(donated);
+
+        engine.query(Query::new("SELECT 13")).unwrap();
+        let _ = engine.take_output();
+        if let Some(at) = split {
+            engine.feed(&packet[..at]).unwrap();
+            engine.feed(&packet[at..]).unwrap();
+        } else {
+            engine.feed(&packet).unwrap();
+        }
+        let [Event::Data(out)]: [Event; 1] = events(&mut engine).try_into().unwrap() else {
+            panic!("expected Data");
+        };
+        assert_eq!(out, block);
+        assert!(
+            out.capacity() <= limit,
+            "split {split:?}: capacity {} exceeded limit {limit}",
+            out.capacity()
+        );
+    }
+}
+
+#[test]
+fn last_data_block_len_presizes_fragmented_blocks_without_overshoot_and_resets() {
+    let block = framed_string_block(64 * 1024);
+    let packet = data_packet(&block);
+    let sentinel = data_packet(&framed_empty_block());
+
+    let mut engine = ready_engine();
+    engine.query(Query::new("SELECT 13")).unwrap();
+    let _ = engine.take_output();
+
+    // Block 1 establishes `last_data_block_len = 64 KiB` (caller does NOT recycle).
+    engine.feed(&packet).unwrap();
+    let [Event::Data(first)]: [Event; 1] = events(&mut engine).try_into().unwrap() else {
+        panic!("expected Data");
+    };
+    assert_eq!(first.len(), block.len());
+    assert_eq!(engine.last_data_block_len, block.len());
+
+    // Block 2 arrives fragmented, with its completing chunk carrying the
+    // following sentinel + EndOfStream. `last_data_block_len` pre-sizes
+    // `native` to exact `block.len()`, and clamping `offered` to
+    // `native_hint - previous` prevents trailing sentinel bytes from forcing a
+    // doubling reallocation!
+    let mut second_and_tail = packet.clone();
+    second_and_tail.extend_from_slice(&sentinel);
+    second_and_tail.push(SERVER_PACKET_END_OF_STREAM as u8);
+
+    engine.feed(&second_and_tail[..1024]).unwrap();
+    engine.feed(&second_and_tail[1024..]).unwrap();
+    let seen = events(&mut engine);
+    let [Event::Data(second), Event::EndOfStream] = seen.as_slice() else {
+        panic!("expected Data and EndOfStream");
+    };
+    assert_eq!(second, &block);
+    assert_eq!(second.capacity(), block.len());
+    assert_eq!(engine.last_data_block_len, 0);
+
+    // Also verify multi-frame compressed second block uses `last_data_block_len`
+    // and resets on reusable Exception.
+    let mut comp = ready_engine().with_compression(true);
+    comp.query(Query::new("SELECT 13")).unwrap();
+    let _ = comp.take_output();
+    let multi_frame_block = framed_string_block(90 * 1024);
+    let f1 = compress_lz4_frame(&multi_frame_block[..40 * 1024]).unwrap();
+    let f2 = compress_lz4_frame(&multi_frame_block[40 * 1024..70 * 1024]).unwrap();
+    let f3 = compress_lz4_frame(&multi_frame_block[70 * 1024..]).unwrap();
+    let comp_packet = packet_with_frames(SERVER_PACKET_DATA, &[f1, f2, f3]);
+
+    comp.feed(&comp_packet).unwrap();
+    let _ = events(&mut comp);
+    assert_eq!(comp.last_data_block_len, multi_frame_block.len());
+
+    // Second multi-frame block reserves exact `multi_frame_block.len()` on frame 2.
+    comp.feed(&comp_packet).unwrap();
+    let [Event::Data(comp_second)]: [Event; 1] = events(&mut comp).try_into().unwrap() else {
+        panic!("expected compressed Data");
+    };
+    assert_eq!(comp_second.len(), multi_frame_block.len());
+    assert_eq!(comp_second.capacity(), multi_frame_block.len());
+
+    // Reusable query Exception resets `last_data_block_len`.
+    comp.feed(&exception(62, b"DB::Exception", b"syntax", b"", 0))
+        .unwrap();
+    let _ = events(&mut comp);
+    assert_eq!(comp.state(), State::Ready);
+    assert_eq!(comp.last_data_block_len, 0);
+
+    // Non-recycled fragmented block whose doubling leaves > 1 MiB slack is
+    // shrunk on completion by `take_native`.
+    let slack_block = framed_string_block(2 * 1024 * 1024 + 64 * 1024);
+    let slack_packet = data_packet(&slack_block);
+    let mut slack_engine = ready_engine();
+    slack_engine.query(Query::new("SELECT 13")).unwrap();
+    let _ = slack_engine.take_output();
+    slack_engine.feed(&slack_packet[..2 * 1024 * 1024]).unwrap();
+    slack_engine.feed(&slack_packet[2 * 1024 * 1024..]).unwrap();
+    let [Event::Data(trimmed)]: [Event; 1] = events(&mut slack_engine).try_into().unwrap() else {
+        panic!("expected Data");
+    };
+    assert_eq!(trimmed.len(), slack_block.len());
+    assert!(trimmed.capacity() - trimmed.len() <= (trimmed.len() / 8).max(1 << 20));
+}
+
+#[test]
+fn recycled_block_grown_by_hint_is_shrunk_on_small_completion() {
+    let large_block = framed_string_block(4 << 20);
+    let small_block = framed_string_block(8 * 1024);
+
+    // 1. Plain path: recycle 64 KiB, complete 4 MiB Data block to set
+    // `last_data_block_len`, recycle another 64 KiB buffer, then feed an 8 KiB
+    // Data block across two reads so `native_hint` grows it to 4 MiB.
+    let mut plain = ready_engine();
+    plain.query(Query::new("SELECT 13")).unwrap();
+    let _ = plain.take_output();
+    plain.recycle_block(Vec::with_capacity(64 * 1024));
+
+    plain.feed(&data_packet(&large_block)).unwrap();
+    let [Event::Data(first)]: [Event; 1] = events(&mut plain).try_into().unwrap() else {
+        panic!("expected large Data");
+    };
+    assert_eq!(first.len(), large_block.len());
+    assert_eq!(plain.last_data_block_len, large_block.len());
+
+    plain.recycle_block(Vec::with_capacity(64 * 1024));
+    let small_packet = data_packet(&small_block);
+    plain.feed(&small_packet[..128]).unwrap();
+    plain.feed(&small_packet[128..]).unwrap();
+    let [Event::Data(tail)]: [Event; 1] = events(&mut plain).try_into().unwrap() else {
+        panic!("expected small Data");
+    };
+    assert_eq!(tail, small_block);
+    let max_slack = (tail.len() / 8).max(1 << 20);
+    assert!(
+        tail.capacity() - tail.len() <= max_slack,
+        "plain hint-grown recycled buffer retained {} bytes for {} byte block",
+        tail.capacity(),
+        tail.len()
+    );
+
+    // 2. Compressed multi-frame path: recycle 4 KiB, complete 4 MiB compressed
+    // Data block, recycle 4 KiB, then feed an 8 KiB Data block in two frames so
+    // frame 2 triggers the `native_hint` reservation to 4 MiB.
+    let mut comp = ready_engine().with_compression(true);
+    comp.query(Query::new("SELECT 79")).unwrap();
+    let _ = comp.take_output();
+    comp.recycle_block(Vec::with_capacity(4 * 1024));
+
+    let large_frames: Vec<Vec<u8>> = large_block
+        .chunks(1 << 20)
+        .map(|chunk| compress_lz4_frame(chunk).unwrap())
+        .collect();
+    comp.feed(&packet_with_frames(SERVER_PACKET_DATA, &large_frames))
+        .unwrap();
+    let _ = events(&mut comp);
+    assert_eq!(comp.last_data_block_len, large_block.len());
+
+    comp.recycle_block(Vec::with_capacity(4 * 1024));
+    let f1 = compress_lz4_frame(&small_block[..3 * 1024]).unwrap();
+    let f2 = compress_lz4_frame(&small_block[3 * 1024..]).unwrap();
+    comp.feed(&packet_with_frames(SERVER_PACKET_DATA, &[f1, f2]))
+        .unwrap();
+    let [Event::Data(comp_tail)]: [Event; 1] = events(&mut comp).try_into().unwrap() else {
+        panic!("expected small compressed Data");
+    };
+    assert_eq!(comp_tail, small_block);
+    assert!(
+        comp_tail.capacity() - comp_tail.len() <= (comp_tail.len() / 8).max(1 << 20),
+        "compressed hint-grown recycled buffer retained {} bytes for {} byte block",
+        comp_tail.capacity(),
+        comp_tail.len()
+    );
+}
+
+#[test]
+fn recycle_block_and_with_max_block_bytes_enforce_caps_and_terminal_drops() {
+    let mut engine = ready_engine();
+
+    // Empty buffer ignored.
+    engine.recycle_block(Vec::new());
+    assert_eq!(engine.recycled_block.capacity(), 0);
+
+    // Oversized (> 16 MiB) buffer dropped instead of shrunk/retained.
+    let oversized = Vec::with_capacity(RETAINED_BLOCK_CAP + 4096);
+    engine.recycle_block(oversized);
+    assert_eq!(engine.recycled_block.capacity(), 0);
+
+    // Smaller donation does not replace a larger retained buffer.
+    let mut larger = Vec::with_capacity(64 * 1024);
+    larger.extend_from_slice(b"stale_user_1");
+    let larger_cap = larger.capacity();
+    let larger_ptr = larger.as_ptr();
+    engine.recycle_block(larger);
+    assert!(engine.recycled_block.is_empty());
+    assert_eq!(engine.recycled_block.capacity(), larger_cap);
+
+    engine.recycle_block(Vec::with_capacity(8 * 1024));
+    assert_eq!(engine.recycled_block.capacity(), larger_cap);
+    assert_eq!(engine.recycled_block.as_ptr(), larger_ptr);
+
+    // Warm `frame_buf` and `insert_buf` as well, then lower `max_block_bytes`
+    // and verify `with_max_block_bytes` drops caches above the new cap while
+    // keeping caches that fit.
+    engine.frame_buf = Vec::with_capacity(32 * 1024);
+    engine.insert_buf = Vec::with_capacity(64 * 1024);
+
+    engine = engine.with_max_block_bytes(48 * 1024);
+    assert_eq!(engine.recycled_block.capacity(), 0);
+    assert_eq!(engine.insert_buf.capacity(), 0);
+    assert!(engine.frame_buf.capacity() >= 32 * 1024);
+
+    engine = engine.with_max_block_bytes(MIN_MAX_BLOCK_BYTES);
+    assert_eq!(engine.frame_buf.capacity(), 0);
+
+    // All terminal transitions release idle buffers and ignore new donations.
+    // 1. Closed via `finish()`.
+    engine.recycle_block(Vec::with_capacity(MIN_MAX_BLOCK_BYTES));
+    assert!(engine.recycled_block.capacity() >= MIN_MAX_BLOCK_BYTES);
+    assert_eq!(engine.finish(), Ok(()));
+    assert_eq!(engine.state(), State::Closed);
+    assert_eq!(engine.recycled_block.capacity(), 0);
+    engine.recycle_block(Vec::with_capacity(MIN_MAX_BLOCK_BYTES));
+    assert_eq!(engine.recycled_block.capacity(), 0);
+
+    // 2. Terminal ServerException.
+    let mut ex_engine = ready_engine();
+    ex_engine.recycled_block = Vec::with_capacity(8192);
+    ex_engine.frame_buf = Vec::with_capacity(8192);
+    ex_engine.insert_buf = Vec::with_capacity(8192);
+    ex_engine.feed(&auth_exception()).unwrap();
+    assert_eq!(ex_engine.state(), EXCEPTION_FAILED);
+    assert_eq!(ex_engine.recycled_block.capacity(), 0);
+    assert_eq!(ex_engine.frame_buf.capacity(), 0);
+    assert_eq!(ex_engine.insert_buf.capacity(), 0);
+
+    // 3. Protocol failure (`fail_protocol`) also releases `output` capacity.
+    let mut proto_engine = ready_engine();
+    proto_engine.query(Query::new("SELECT 13")).unwrap();
+    proto_engine.recycled_block = Vec::with_capacity(8192);
+    proto_engine.frame_buf = Vec::with_capacity(8192);
+    proto_engine.insert_buf = Vec::with_capacity(8192);
+    assert!(proto_engine.output.capacity() > 0);
+    assert!(proto_engine.feed(&[SERVER_PACKET_PONG as u8]).is_err());
+    assert_eq!(proto_engine.state(), PROTOCOL_FAILED);
+    assert_eq!(proto_engine.output.capacity(), 0);
+    assert_eq!(proto_engine.recycled_block.capacity(), 0);
+    assert_eq!(proto_engine.frame_buf.capacity(), 0);
+    assert_eq!(proto_engine.insert_buf.capacity(), 0);
+
+    // 4. InsertEndedBeforeSchema releases `output` and idle buffers.
+    let mut early_engine = ready_engine();
+    early_engine
+        .insert(Query::new("INSERT INTO items VALUES"))
+        .unwrap();
+    early_engine
+        .insert_block(&sample_batch(&[(13, "user_1")]))
+        .unwrap();
+    early_engine.recycled_block = Vec::with_capacity(8192);
+    early_engine.frame_buf = Vec::with_capacity(8192);
+    early_engine.insert_buf = Vec::with_capacity(8192);
+    early_engine
+        .feed(&[SERVER_PACKET_END_OF_STREAM as u8])
+        .unwrap();
+    assert_eq!(
+        early_engine.state(),
+        State::Failed(FailureKind::InsertEndedBeforeSchema)
+    );
+    assert_eq!(early_engine.output.capacity(), 0);
+    assert_eq!(early_engine.recycled_block.capacity(), 0);
+    assert_eq!(early_engine.frame_buf.capacity(), 0);
+    assert_eq!(early_engine.insert_buf.capacity(), 0);
+}
+
+#[test]
+fn swap_output_reuses_capacity_clears_stale_bytes_and_drops_oversized_or_terminal_donations() {
+    let mut engine = ready_engine();
+    let mut write_buf = Vec::with_capacity(4096);
+    write_buf.extend_from_slice(b"stale_bytes");
+    let donated_ptr = write_buf.as_ptr();
+    let donated_cap = write_buf.capacity();
+
+    // Swapping when `engine.output` is empty still clears `write_buf` and
+    // moves its allocation into `engine.output`.
+    engine.swap_output(&mut write_buf);
+    assert!(write_buf.is_empty());
+    assert_eq!(engine.output.as_ptr(), donated_ptr);
+    assert_eq!(engine.output.capacity(), donated_cap);
+
+    // Subsequent Ping writes into the donated allocation without reallocating.
+    engine.ping().unwrap();
+    engine.swap_output(&mut write_buf);
+    assert_eq!(write_buf, [CLIENT_PACKET_PING as u8]);
+    assert_eq!(write_buf.as_ptr(), donated_ptr);
+    assert_eq!(write_buf.capacity(), donated_cap);
+    engine.feed(&[SERVER_PACKET_PONG as u8]).unwrap();
+    assert_eq!(events(&mut engine), [Event::Pong]);
+
+    // Oversized (> 16 MiB) donated buffer still receives all queued output,
+    // while its oversized backing allocation is dropped instead of kept.
+    engine.ping().unwrap();
+    let mut huge_buf = Vec::with_capacity(RETAINED_BLOCK_CAP + 4096);
+    huge_buf.extend_from_slice(b"discard_me");
+    engine.swap_output(&mut huge_buf);
+    assert_eq!(huge_buf, [CLIENT_PACKET_PING as u8]);
+    assert_eq!(engine.output.capacity(), 0);
+    engine.feed(&[SERVER_PACKET_PONG as u8]).unwrap();
+    let _ = events(&mut engine);
+
+    // Terminal state delivers any untaken output while dropping the caller's
+    // donated allocation.
+    let mut handshaking = Connection::new(client_hello()).unwrap();
+    let expected_hello = handshaking.output.clone();
+    handshaking.feed(&auth_exception()).unwrap();
+    assert_eq!(handshaking.state(), EXCEPTION_FAILED);
+    let mut terminal_buf = Vec::with_capacity(4096);
+    terminal_buf.extend_from_slice(b"discard_me");
+    handshaking.swap_output(&mut terminal_buf);
+    assert_eq!(terminal_buf, expected_hello);
+    assert_eq!(handshaking.output.capacity(), 0);
+}
+
+#[test]
+fn insert_block_matches_encode_block_plus_insert_data_plain_and_compressed() {
+    use ch_core_rs::native::encode::encode_block;
+
+    let large_str = "u".repeat(INSERT_FRAME_PLAINTEXT + 65_536);
+    let batches = [
+        sample_batch(&[]),
+        sample_batch(&[(13, "user_1"), (79, "user_2")]),
+        sample_batch(&[(13, large_str.as_str())]),
+    ];
+
+    let mut encode_options = EncodeOptions::default();
+    encode_options.protocol_revision = ENGINE_REVISION;
+
+    for compression in [false, true] {
+        // Post-schema upload.
+        let schema = zero_row_block(&[("n", "UInt64"), ("s", "String")]);
+        let mut by_bytes = inserting_engine_with_schema(&schema, compression);
+        let mut by_batch = inserting_engine_with_schema(&schema, compression);
+
+        for batch in &batches {
+            let raw = encode_block(batch, &encode_options).unwrap();
+            by_bytes.insert_data(&raw).unwrap();
+            by_batch.insert_block(batch).unwrap();
+            assert_eq!(
+                by_batch.take_output(),
+                by_bytes.take_output(),
+                "compression {compression}"
+            );
+        }
+        assert_eq!(by_batch.state(), State::Inserting);
+
+        // Compressed `insert_buf` was reused and kept within RETAINED_BLOCK_CAP.
+        if compression {
+            assert!(by_batch.insert_buf.capacity() > INSERT_FRAME_PLAINTEXT);
+            assert!(by_batch.insert_buf.capacity() <= RETAINED_BLOCK_CAP);
+            let warm_ptr = by_batch.insert_buf.as_ptr();
+            by_batch.insert_block(&batches[1]).unwrap();
+            let _ = by_batch.take_output();
+            assert_eq!(by_batch.insert_buf.as_ptr(), warm_ptr);
+        } else {
+            assert_eq!(by_batch.insert_buf.capacity(), 0);
+        }
+
+        // Early upload before InsertSchema + early finish_insert.
+        let mut early_bytes = ready_engine().with_compression(compression);
+        let mut early_batch = ready_engine().with_compression(compression);
+        early_bytes
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        early_batch
+            .insert(Query::new("INSERT INTO items VALUES"))
+            .unwrap();
+        let _ = early_bytes.take_output();
+        let _ = early_batch.take_output();
+
+        let raw = encode_block(&batches[1], &encode_options).unwrap();
+        early_bytes.insert_data(&raw).unwrap();
+        early_bytes.finish_insert().unwrap();
+        early_batch.insert_block(&batches[1]).unwrap();
+        early_batch.finish_insert().unwrap();
+        assert_eq!(early_batch.take_output(), early_bytes.take_output());
+        assert!(early_batch.active_query_early_insert_data);
+        assert!(early_batch.active_query_early_insert_finish);
+    }
+
+    // Compressed `insert_block` above 16 MiB drops `insert_buf` after framing.
+    let over_16m = sample_batch(&[(79, &"z".repeat(RETAINED_BLOCK_CAP + 32 * 1024))]);
+    let schema = zero_row_block(&[("n", "UInt64"), ("s", "String")]);
+    let mut comp = inserting_engine_with_schema(&schema, true);
+    comp.insert_block(&over_16m).unwrap();
+    assert!(!comp.take_output().is_empty());
+    assert_eq!(comp.insert_buf.capacity(), 0);
+}
+
+#[test]
+fn insert_block_enforces_exact_max_block_bytes_before_allocating_and_sizes_exact_output() {
+    let batch = sample_batch(&[(13, &"x".repeat(2048))]);
+    let mut encode_options = EncodeOptions::default();
+    encode_options.protocol_revision = ENGINE_REVISION;
+    let exact_len = encoded_block_len(&batch, &encode_options).unwrap();
+    assert!(exact_len > MIN_MAX_BLOCK_BYTES);
+
+    // At `exact_len - 1`, rejected before touching `output` or `insert_buf`.
+    for compression in [false, true] {
+        let schema = zero_row_block(&[("n", "UInt64"), ("s", "String")]);
+        let mut engine =
+            inserting_engine_with_schema(&schema, compression).with_max_block_bytes(exact_len - 1);
+        assert_eq!(engine.output.capacity(), 0);
+        assert_eq!(engine.insert_buf.capacity(), 0);
+        assert_eq!(
+            engine.insert_block(&batch),
+            Err(ProtocolError::InvalidInsertBlock(
+                InsertBlockError::TooLarge {
+                    len: exact_len,
+                    limit: exact_len - 1,
+                }
+            ))
+        );
+        assert_eq!(engine.output.capacity(), 0);
+        assert_eq!(engine.insert_buf.capacity(), 0);
+    }
+
+    // At `exact_len` and `exact_len + 1`, accepted; uncompressed into empty
+    // `output` reserves exact `exact_len + 2`.
+    for limit in [exact_len, exact_len + 1] {
+        let schema = zero_row_block(&[("n", "UInt64"), ("s", "String")]);
+        let mut engine = inserting_engine_with_schema(&schema, false).with_max_block_bytes(limit);
+        engine.insert_block(&batch).unwrap();
+        assert_eq!(engine.output.len(), exact_len + 2);
+        assert_eq!(engine.output.capacity(), exact_len + 2);
+    }
+}
+
+#[test]
+fn insert_block_validates_encode_errors_no_columns_variant_order_and_barriers() {
+    use ch_core_rs::column::{Column, PrimitiveColumn, Utf8Column, VariantColumn};
+    use ch_core_rs::schema::Schema;
+
+    // 1. Valid zero-column batch -> InsertBlockError::NoColumns.
+    let mut engine = inserting_engine();
+    let empty_batch = ColBatch::default();
+    assert_eq!(
+        engine.insert_block(&empty_batch),
+        Err(ProtocolError::InvalidInsertBlock(
+            InsertBlockError::NoColumns
+        ))
+    );
+    assert!(engine.output.is_empty());
+
+    // 2. Malformed ColBatch -> InsertBlockError::Encode with PartialEq
+    // reflexivity, single-message Display chain, and Error::source() downcast,
+    // taking precedence before NoColumns / TooLarge.
+    let malformed = ColBatch {
+        schema: Schema::new(vec![Field {
+            name: "n".into(),
+            ch_type: ChType::Int64,
+        }]),
+        columns: Vec::new(),
+        num_rows: 1,
+    };
+    let mut tiny_cap_engine = inserting_engine().with_max_block_bytes(MIN_MAX_BLOCK_BYTES);
+    let err = tiny_cap_engine.insert_block(&malformed).unwrap_err();
+    assert_eq!(
+        err,
+        err.clone(),
+        "InsertBlockError::Encode must be Eq-reflexive"
+    );
+    assert_ne!(
+        err,
+        ProtocolError::InvalidInsertBlock(InsertBlockError::NoColumns)
+    );
+
+    let mut levels = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(level) = current {
+        levels.push(level.to_string());
+        current = level.source();
+    }
+    assert_eq!(levels.len(), 3, "{levels:?}");
+    assert_eq!(levels[0], "invalid INSERT Native block");
+    assert_eq!(levels[1], "Native block encode failed");
+    let report = levels.join(": ");
+    for level in &levels {
+        assert_eq!(report.matches(level.as_str()).count(), 1, "{report}");
+    }
+    let insert_err = std::error::Error::source(&err)
+        .and_then(|s| s.downcast_ref::<InsertBlockError>())
+        .expect("InsertBlockError source");
+    assert!(matches!(insert_err, InsertBlockError::Encode(_)));
+    assert!(std::error::Error::source(insert_err)
+        .and_then(|s| s.downcast_ref::<EncodeError>())
+        .is_some());
+
+    // 3. VariantOrderMismatch checked directly against batch.schema.fields
+    // after InsertSchema, matched by column name.
+    let schema = zero_row_block(&[("id", "UInt64"), ("v", "Array(Variant(String, UInt64))")]);
+    let reordered_variant_type = ChType::Variant(vec![ChType::UInt64, ChType::String]);
+    let reordered_col = Column::Array(ch_core_rs::column::ArrayColumn {
+        offsets: vec![0, 1],
+        values: Box::new(Column::Variant(
+            VariantColumn::try_new(
+                &[0],
+                vec![
+                    Column::UInt64(PrimitiveColumn::new(vec![13])),
+                    Column::Utf8(Utf8Column::new(vec![0], Vec::new())),
+                ],
+            )
+            .unwrap(),
+        )),
+    });
+    let reordered_batch = ColBatch::new(
+        Schema::new(vec![Field {
+            name: "v".into(),
+            ch_type: ChType::Array(Box::new(reordered_variant_type)),
+        }]),
+        vec![reordered_col],
+        1,
+    );
+    let mut variant_engine = inserting_engine_with_schema(&schema, false);
+    assert_eq!(
+        variant_engine.insert_block(&reordered_batch),
+        Err(ProtocolError::InvalidInsertBlock(
+            InsertBlockError::VariantOrderMismatch {
+                column: "v".into(),
+                block_type: "Array(Variant(UInt64, String))".into(),
+                schema_type: "Array(Variant(String, UInt64))".into(),
+            }
+        ))
+    );
+    assert!(variant_engine.output.is_empty());
+
+    // 4. Write barrier and invalid-state checks leave queued output and
+    // `active_query_early_insert_data` untouched.
+    let valid_batch = sample_batch(&[(13, "user_1")]);
+    let mut ready = ready_engine();
+    assert_eq!(
+        ready.insert_block(&valid_batch),
+        Err(ProtocolError::InvalidState {
+            operation: "send INSERT data",
+            state: State::Ready,
+        })
+    );
+
+    let mut barrier_engine = ready_engine();
+    barrier_engine
+        .insert(Query::new("INSERT INTO items VALUES"))
+        .unwrap();
+    let initial_request = barrier_engine.output.clone();
+    // Feed schema without draining `Event::InsertSchema`: write barrier blocks!
+    barrier_engine
+        .feed(&data_packet(&zero_row_block(&[
+            ("n", "UInt64"),
+            ("s", "String"),
+        ])))
+        .unwrap();
+    assert_eq!(
+        barrier_engine.insert_block(&valid_batch),
+        Err(ProtocolError::InvalidState {
+            operation:
+                "send INSERT data while a non-telemetry server packet is queued or partly received",
+            state: State::Inserting,
+        })
+    );
+    assert_eq!(barrier_engine.output, initial_request);
+    assert!(!barrier_engine.active_query_early_insert_data);
 }

@@ -567,3 +567,67 @@ fn live_midupload_telemetry_allows_writes_at_every_split() {
         }
     }
 }
+
+#[test]
+fn captured_insert_block_and_swap_output_match_wire_captures() {
+    for capture in CAPTURES {
+        if matches!(
+            capture.label,
+            "before_schema" | "inline_values" | "insert_select" | "inline_async"
+        ) {
+            continue;
+        }
+        let chunks: Vec<Vec<(u64, &str)>> = match capture.label {
+            "multi" => vec![vec![(13, "user_1"), (79, "user_2")], vec![(17, "")]],
+            "zero_rows" => vec![vec![]],
+            "completion_exception" => vec![vec![(179, "rejected")]],
+            "midupload" => vec![vec![(13, "user_1")], vec![(79, "user_2")]],
+            "progress_after_finish" => vec![vec![(13, "user_1")]],
+            _ => vec![],
+        };
+        let mut connection = start(capture);
+        let _ = feed_chunks(&mut connection, capture.schema, []);
+        let mut write_buf = Vec::new();
+        let mut uploaded = Vec::new();
+        for (index, rows) in chunks.iter().enumerate() {
+            let mut offsets = vec![0];
+            let mut data = Vec::new();
+            for (_, value) in rows {
+                data.extend_from_slice(value.as_bytes());
+                offsets.push(data.len() as i32);
+            }
+            let batch = ColBatch::new(
+                Schema::new(vec![
+                    Field {
+                        name: "n".into(),
+                        ch_type: ChType::UInt64,
+                    },
+                    Field {
+                        name: "s".into(),
+                        ch_type: ChType::String,
+                    },
+                ]),
+                vec![
+                    Column::UInt64(PrimitiveColumn::new(rows.iter().map(|(n, _)| *n).collect())),
+                    Column::Utf8(Utf8Column::new(offsets, data)),
+                ],
+                rows.len(),
+            );
+            connection.insert_block(&batch).unwrap();
+            connection.swap_output(&mut write_buf);
+            uploaded.extend_from_slice(&write_buf);
+            // Return cleared buffer to `connection` for reuse on the next write.
+            connection.swap_output(&mut write_buf);
+            assert!(write_buf.is_empty());
+            if index == 0 {
+                let _ = feed_chunks(&mut connection, capture.midupload, []);
+            }
+        }
+        assert_eq!(uploaded, capture.upload, "{}", capture.label);
+        if !capture.finish.is_empty() {
+            connection.finish_insert().unwrap();
+            connection.swap_output(&mut write_buf);
+            assert_eq!(write_buf, capture.finish, "{}", capture.label);
+        }
+    }
+}
