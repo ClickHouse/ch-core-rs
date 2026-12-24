@@ -12,11 +12,12 @@ mod scan;
 pub(crate) use scan::BinaryTypeScanner;
 
 use crate::native::aggregate_function::aggregate_state_codec;
+use crate::native::encode::EncodeSink;
 use crate::native::protocol::MAX_TYPE_DEPTH;
 use crate::native::type_parser::{
     parse_ch_type, parse_text_header, parse_wire_type, resolves_to_nothing,
 };
-use crate::native::varint::{write_varint, ByteReader};
+use crate::native::varint::ByteReader;
 use crate::schema::{
     ChType, IntervalKind, QBitElementType, JSON_MAX_DYNAMIC_PATHS, JSON_MAX_DYNAMIC_TYPES,
     JSON_MAX_TYPED_PATHS, QBIT_MAX_DIMENSION,
@@ -637,28 +638,28 @@ fn quote_string_literal(value: &str) -> String {
 /// core scalar/container types. Name-decoration and aggregate types use the
 /// server's Custom tag so their already-canonical `Display` spelling remains
 /// the single source of truth for function parameters and aliases.
-pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
+pub(crate) fn write_binary_type<S: EncodeSink>(buf: &mut S, ch_type: &ChType) {
     match ch_type {
-        ChType::Nothing => buf.push(0x00),
-        ChType::UInt8 => buf.push(0x01),
-        ChType::UInt16 => buf.push(0x02),
-        ChType::UInt32 => buf.push(0x03),
-        ChType::UInt64 => buf.push(0x04),
-        ChType::UInt128 => buf.push(0x05),
-        ChType::UInt256 => buf.push(0x06),
-        ChType::Int8 => buf.push(0x07),
-        ChType::Int16 => buf.push(0x08),
-        ChType::Int32 => buf.push(0x09),
-        ChType::Int64 => buf.push(0x0a),
-        ChType::Int128 => buf.push(0x0b),
-        ChType::Int256 => buf.push(0x0c),
-        ChType::Float32 => buf.push(0x0d),
-        ChType::Float64 => buf.push(0x0e),
-        ChType::Date => buf.push(0x0f),
-        ChType::Date32 => buf.push(0x10),
-        ChType::DateTime { timezone: None } => buf.push(0x11),
+        ChType::Nothing => buf.push_byte(0x00),
+        ChType::UInt8 => buf.push_byte(0x01),
+        ChType::UInt16 => buf.push_byte(0x02),
+        ChType::UInt32 => buf.push_byte(0x03),
+        ChType::UInt64 => buf.push_byte(0x04),
+        ChType::UInt128 => buf.push_byte(0x05),
+        ChType::UInt256 => buf.push_byte(0x06),
+        ChType::Int8 => buf.push_byte(0x07),
+        ChType::Int16 => buf.push_byte(0x08),
+        ChType::Int32 => buf.push_byte(0x09),
+        ChType::Int64 => buf.push_byte(0x0a),
+        ChType::Int128 => buf.push_byte(0x0b),
+        ChType::Int256 => buf.push_byte(0x0c),
+        ChType::Float32 => buf.push_byte(0x0d),
+        ChType::Float64 => buf.push_byte(0x0e),
+        ChType::Date => buf.push_byte(0x0f),
+        ChType::Date32 => buf.push_byte(0x10),
+        ChType::DateTime { timezone: None } => buf.push_byte(0x11),
         ChType::DateTime { timezone: Some(tz) } => {
-            buf.push(0x12);
+            buf.push_byte(0x12);
             write_string(buf, tz.as_bytes());
         }
         ChType::DateTime64 {
@@ -674,22 +675,22 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
             buf.extend_from_slice(&[0x14, *precision]);
             write_string(buf, tz.as_bytes());
         }
-        ChType::String => buf.push(0x15),
+        ChType::String => buf.push_byte(0x15),
         ChType::FixedString(width) => {
-            buf.push(0x16);
-            write_varint(buf, *width as u64);
+            buf.push_byte(0x16);
+            buf.write_varint(*width as u64);
         }
         ChType::Enum8 { variants } => {
-            buf.push(0x17);
-            write_varint(buf, variants.len() as u64);
+            buf.push_byte(0x17);
+            buf.write_varint(variants.len() as u64);
             for (name, value) in variants {
                 write_string(buf, name.as_bytes());
-                buf.push(*value as u8);
+                buf.push_byte(*value as u8);
             }
         }
         ChType::Enum16 { variants } => {
-            buf.push(0x18);
-            write_varint(buf, variants.len() as u64);
+            buf.push_byte(0x18);
+            buf.write_varint(variants.len() as u64);
             for (name, value) in variants {
                 write_string(buf, name.as_bytes());
                 buf.extend_from_slice(&value.to_le_bytes());
@@ -700,7 +701,7 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
             scale,
             bits,
         } => {
-            buf.push(match bits {
+            buf.push_byte(match bits {
                 32 => 0x19,
                 64 => 0x1a,
                 128 => 0x1b,
@@ -713,9 +714,9 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
                 write_string(buf, ch_type.to_string().as_bytes());
             }
         }
-        ChType::Uuid => buf.push(0x1d),
+        ChType::Uuid => buf.push_byte(0x1d),
         ChType::Array(inner) => {
-            buf.push(0x1e);
+            buf.push_byte(0x1e);
             write_binary_type(buf, inner);
         }
         ChType::Tuple(elements) => {
@@ -723,8 +724,8 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
             // `Iterator::all` is vacuously true for zero elements, so keep the
             // explicit nonempty guard when choosing the named 0x20 tag.
             let named = !elements.is_empty() && elements.iter().all(|(name, _)| name.is_some());
-            buf.push(if named { 0x20 } else { 0x1f });
-            write_varint(buf, elements.len() as u64);
+            buf.push_byte(if named { 0x20 } else { 0x1f });
+            buf.write_varint(elements.len() as u64);
             for (name, element) in elements {
                 if let Some(name) = name {
                     write_string(buf, name.as_bytes());
@@ -736,43 +737,43 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
             buf.extend_from_slice(&[0x22, interval_tag(*kind)]);
         }
         ChType::Nullable(inner) => {
-            buf.push(0x23);
+            buf.push_byte(0x23);
             write_binary_type(buf, inner);
         }
         ChType::LowCardinality(inner) => {
-            buf.push(0x26);
+            buf.push_byte(0x26);
             write_binary_type(buf, inner);
         }
         ChType::Map(key, value) => {
-            buf.push(0x27);
+            buf.push_byte(0x27);
             write_binary_type(buf, key);
             write_binary_type(buf, value);
         }
-        ChType::Ipv4 => buf.push(0x28),
-        ChType::Ipv6 => buf.push(0x29),
+        ChType::Ipv4 => buf.push_byte(0x28),
+        ChType::Ipv6 => buf.push_byte(0x29),
         ChType::Variant(alternatives) => {
-            buf.push(0x2a);
-            write_varint(buf, alternatives.len() as u64);
+            buf.push_byte(0x2a);
+            buf.write_varint(alternatives.len() as u64);
             for alternative in alternatives {
                 write_binary_type(buf, alternative);
             }
         }
         ChType::Dynamic { max_types } => buf.extend_from_slice(&[0x2b, *max_types]),
-        ChType::Bool => buf.push(0x2d),
-        ChType::BFloat16 => buf.push(0x31),
-        ChType::Time => buf.push(0x32),
+        ChType::Bool => buf.push_byte(0x2d),
+        ChType::BFloat16 => buf.push_byte(0x31),
+        ChType::Time => buf.push_byte(0x32),
         ChType::Time64 { precision } => buf.extend_from_slice(&[0x34, *precision]),
         ChType::QBit {
             element_type,
             dimension,
         } => {
-            buf.push(0x36);
+            buf.push_byte(0x36);
             write_binary_type(buf, &element_type.ch_type());
-            write_varint(buf, *dimension as u64);
+            buf.write_varint(*dimension as u64);
         }
         ChType::Nested(fields) => {
-            buf.push(0x2f);
-            write_varint(buf, fields.len() as u64);
+            buf.push_byte(0x2f);
+            buf.write_varint(fields.len() as u64);
             for (name, field) in fields {
                 write_string(buf, name.as_bytes());
                 write_binary_type(buf, field);
@@ -788,20 +789,20 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
             skip_paths,
             skip_regexps,
         } => {
-            buf.push(0x30);
-            buf.push(0);
-            write_varint(buf, *max_dynamic_paths as u64);
-            buf.push(*max_dynamic_types);
-            write_varint(buf, typed_paths.len() as u64);
+            buf.push_byte(0x30);
+            buf.push_byte(0);
+            buf.write_varint(*max_dynamic_paths as u64);
+            buf.push_byte(*max_dynamic_types);
+            buf.write_varint(typed_paths.len() as u64);
             for (path, ch_type) in typed_paths {
                 write_string(buf, path.as_bytes());
                 write_binary_type(buf, ch_type);
             }
-            write_varint(buf, skip_paths.len() as u64);
+            buf.write_varint(skip_paths.len() as u64);
             for path in skip_paths {
                 write_string(buf, path.as_bytes());
             }
-            write_varint(buf, skip_regexps.len() as u64);
+            buf.write_varint(skip_regexps.len() as u64);
             for regex in skip_regexps {
                 write_string(buf, regex.as_bytes());
             }
@@ -810,7 +811,7 @@ pub(crate) fn write_binary_type(buf: &mut Vec<u8>, ch_type: &ChType) {
         | ChType::AggregateFunction { .. }
         | ChType::Geo(_)
         | ChType::Geometry => {
-            buf.push(0x2c);
+            buf.push_byte(0x2c);
             write_string(buf, ch_type.to_string().as_bytes());
         }
     }
@@ -832,14 +833,15 @@ fn interval_tag(kind: IntervalKind) -> u8 {
     }
 }
 
-fn write_string(buf: &mut Vec<u8>, bytes: &[u8]) {
-    write_varint(buf, bytes.len() as u64);
+fn write_string<S: EncodeSink>(buf: &mut S, bytes: &[u8]) {
+    buf.write_varint(bytes.len() as u64);
     buf.extend_from_slice(bytes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::varint::write_varint;
 
     #[test]
     fn variant_preserves_binary_alternative_order() {

@@ -156,12 +156,18 @@ For development, use a path dependency, a `rev = "<commit>"` pin, or a
 
 Entry points:
 
-- Decode: `native::decode::decode_all_bytes`, or
-  `native::stream_decoder::StreamDecoder` for streams.
-- Encode: `native::encode::encode_block` and `encode_chunked`.
+- Decode: `native::decode::decode_all_bytes`,
+  `decode_next_block` / `decode_next_block_into` (with `ColBatch::default()`)
+  for already-framed blocks, or `native::stream_decoder::StreamDecoder` for
+  streams.
+- Encode: `native::encode::encode_block`, `encode_block_into`,
+  `prepare_encode_block`, `encoded_block_len`, and `encode_chunked`.
 - Binary type headers: if the server sets
   `output_format_native_encode_types_in_binary_format=1`, use the
-  `decode_*_binary_types` functions. Bytes from `encode_*_binary_types` need
+  `decode_*_binary_types` / `decode_*_binary_types_into` functions. Bytes from
+  `encode_*_binary_types` / `encode_*_binary_types_into` /
+  `prepare_encode_block_binary_types` (measured with
+  `encoded_block_len_binary_types`) need
   `input_format_native_decode_types_in_binary_format=1` on the INSERT.
 - Dynamic shared cells and JSON shared-data values stay binary during bulk
   decode. Decode one on demand with

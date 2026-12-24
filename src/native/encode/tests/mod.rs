@@ -16,6 +16,7 @@ mod bool;
 mod containers;
 mod decimal;
 mod dynamic;
+mod exact_len;
 mod interval;
 mod json;
 mod low_cardinality;

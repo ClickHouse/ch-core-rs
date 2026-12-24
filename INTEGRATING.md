@@ -132,18 +132,25 @@ Points that affect the binding's decode and encode code:
 
 - Each `Event::Data` payload is one complete Native block at
   `effective_revision()`. Decode it with `ByteReader` plus
-  `decode_next_block`. Feeding the concatenated payloads to `StreamDecoder`
-  also works but scans block boundaries a second time.
+  `decode_next_block`, or `decode_next_block_into` with a reusable
+  `ColBatch::default()` when consuming one block at a time, and pass the
+  consumed `Vec<u8>` to `Connection::recycle_block` to reuse its allocation.
+  Feeding the concatenated payloads to `StreamDecoder` also works but scans
+  block boundaries a second time.
 - A TCP SELECT with columns starts with a zero-row block that carries only the
   schema. HTTP `FORMAT Native` does not send one, so bindings must accept
   zero-row batches on TCP.
-- For a client-fed INSERT, call `Connection::insert`, decode the
-  `Event::InsertSchema` block at `effective_revision()`, encode each batch with
-  `EncodeOptions::protocol_revision` set to the same value, and pass one block
-  at a time to `insert_data`. The server can reorder columns, fill omitted
-  ones, drop unknown ones, and coerce types, so match by name. Build Variant
-  columns in the schema's member order. `parse_wire_type` keeps that order,
-  and once the schema has arrived `insert_data` rejects a mismatch with
+- For a client-fed INSERT, call `Connection::insert` and decode the
+  `Event::InsertSchema` block at `effective_revision()`. Pass each `ColBatch`
+  directly to `Connection::insert_block` (which encodes at
+  `effective_revision()` without an intermediate `Vec<u8>` on uncompressed
+  uploads), or pre-encode with `EncodeOptions::protocol_revision` set to
+  `effective_revision()` and pass one block at a time to `insert_data`. Drivers
+  can also reuse outbound write buffers with `Connection::swap_output`. The
+  server can reorder columns, fill omitted ones, drop unknown ones, and coerce
+  types, so match by name. Build Variant columns in the schema's member order.
+  `parse_wire_type` keeps that order, and once the schema has arrived both
+  `insert_block` and `insert_data` reject a mismatch with
   `InsertBlockError::VariantOrderMismatch`.
 - The engine fails a query whose first response is an Exception if the query
   sent wire settings, even when the server would keep the socket open. Close
@@ -357,7 +364,10 @@ use ch_core_rs::native::encode::{encode_block, encode_chunked, EncodeOptions};
 // here.
 let options = EncodeOptions::default();
 
-// One Native block from one ColBatch.
+// One Native block from one ColBatch (or append into a reusable Vec<u8> with
+// `encode_block_into`, pre-check and write in one pass with
+// `prepare_encode_block`, or inspect its exact byte length with
+// `encoded_block_len`).
 let bytes = encode_block(&col_batch, &options)?;
 
 // A whole ChunkedBatch: one Native block per chunk, concatenated.

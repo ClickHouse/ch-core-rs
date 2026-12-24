@@ -94,8 +94,25 @@ impl BoolColumn {
     /// Create from per-row bytes (ClickHouse wire format: 1 byte per row).
     /// Packs into Arrow-compatible bitmap.
     pub fn from_wire_bytes(bytes: &[u8]) -> Self {
+        let mut col = Self {
+            bitmap: Vec::new(),
+            len: 0,
+            validity: None,
+        };
+        col.fill_from_wire_bytes(bytes);
+        col
+    }
+
+    /// Populate this column's value bitmap in place from ClickHouse wire bytes
+    /// (1 byte per row, nonzero = true), reusing `self.bitmap`'s capacity.
+    ///
+    /// Packs 8 bytes at a time into the LSB-first Arrow layout with trailing
+    /// unused bits in the final byte set to `0`, and updates `self.len`.
+    /// `self.validity` is left untouched for the caller to set or clear.
+    pub(crate) fn fill_from_wire_bytes(&mut self, bytes: &[u8]) {
         let len = bytes.len();
-        let mut bitmap = Vec::with_capacity(len.div_ceil(8));
+        self.bitmap.clear();
+        self.bitmap.reserve(len.div_ceil(8));
 
         // Pack 8 wire bytes (one per row, nonzero = true) into one Arrow bitmap
         // byte at a time, LSB-first. Same chunked, branchless pack as the
@@ -110,7 +127,7 @@ impl BoolColumn {
                 | (((c[5] != 0) as u8) << 5)
                 | (((c[6] != 0) as u8) << 6)
                 | (((c[7] != 0) as u8) << 7);
-            bitmap.push(byte);
+            self.bitmap.push(byte);
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
@@ -118,14 +135,10 @@ impl BoolColumn {
             for (k, &b) in rem.iter().enumerate() {
                 byte |= ((b != 0) as u8) << k;
             }
-            bitmap.push(byte);
+            self.bitmap.push(byte);
         }
 
-        Self {
-            bitmap,
-            len,
-            validity: None,
-        }
+        self.len = len;
     }
 
     pub fn from_wire_bytes_nullable(bytes: &[u8], validity: Bitmap) -> Self {
@@ -1826,6 +1839,20 @@ mod tests {
         assert!(col.get(4));
         // Packed: 0b10101 = 0x15
         assert_eq!(col.bitmap[0], 0x15);
+
+        let mut reused = BoolColumn::from_wire_bytes_nullable(&[1; 79], Bitmap::all_valid(79));
+        let ptr = reused.bitmap.as_ptr();
+        let cap = reused.bitmap.capacity();
+        reused.fill_from_wire_bytes(&[0, 1, 1]);
+        assert_eq!(reused.len(), 3);
+        assert!(!reused.get(0));
+        assert!(reused.get(1));
+        assert!(reused.get(2));
+        assert_eq!(reused.bitmap, vec![0b0110]);
+        assert_eq!(reused.bitmap.as_ptr(), ptr);
+        assert_eq!(reused.bitmap.capacity(), cap);
+        // `validity` stays untouched for the caller to manage.
+        assert_eq!(reused.validity.as_ref().map(Bitmap::len), Some(79));
     }
 
     #[test]

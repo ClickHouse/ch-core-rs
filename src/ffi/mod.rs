@@ -69,7 +69,97 @@ impl ArrowArrayStream {
     /// from with `release` cleared to `None`.
     pub unsafe fn release_if_set(&mut self) {
         if let Some(release) = self.release {
-            release(self as *mut ArrowArrayStream);
+            // Safety: The caller upholds that `self` is a valid initialized
+            // `ArrowArrayStream` whose `release` callback may be invoked once
+            // per the Arrow C Data Interface.
+            unsafe { release(self as *mut ArrowArrayStream) };
+            self.release = None;
+        }
+    }
+}
+
+#[cfg(test)]
+impl ArrowArrayStream {
+    /// Read the stream schema into `out`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a live initialized `ArrowArrayStream`, and `out` must be
+    /// a valid writable pointer to a zero-initialized `ArrowSchema`.
+    pub(crate) unsafe fn read_schema(&mut self, out: *mut ArrowSchema) -> i32 {
+        let get_schema = self
+            .get_schema
+            .expect("initialized ArrowArrayStream has get_schema");
+        // Safety: The caller upholds that `self` is a live stream and `out` is
+        // a valid writable `ArrowSchema`.
+        unsafe { get_schema(self as *mut ArrowArrayStream, out) }
+    }
+
+    /// Read the next batch from the stream into `out`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a live initialized `ArrowArrayStream`, and `out` must be
+    /// a valid writable pointer to a zero-initialized `ArrowArray`.
+    pub(crate) unsafe fn read_next(&mut self, out: *mut ArrowArray) -> i32 {
+        let get_next = self
+            .get_next
+            .expect("initialized ArrowArrayStream has get_next");
+        // Safety: The caller upholds that `self` is a live stream and `out` is
+        // a valid writable `ArrowArray`.
+        unsafe { get_next(self as *mut ArrowArrayStream, out) }
+    }
+}
+
+#[cfg(test)]
+impl ArrowSchema {
+    pub(crate) fn n_children(&self) -> i64 {
+        self.n_children
+    }
+
+    /// Invoke the release callback if present, then clear it.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an `ArrowSchema` initialized per the Arrow C Data
+    /// Interface, or already released or zero-initialized with `release` set to
+    /// `None`.
+    pub(crate) unsafe fn release_if_set(&mut self) {
+        if let Some(release) = self.release {
+            // Safety: The caller upholds that `self` is a valid initialized
+            // `ArrowSchema` whose `release` callback may be invoked once.
+            unsafe { release(self as *mut ArrowSchema) };
+            self.release = None;
+        }
+    }
+}
+
+#[cfg(test)]
+impl ArrowArray {
+    pub(crate) fn length(&self) -> i64 {
+        self.length
+    }
+
+    pub(crate) fn n_children(&self) -> i64 {
+        self.n_children
+    }
+
+    pub(crate) fn is_released(&self) -> bool {
+        self.release.is_none()
+    }
+
+    /// Invoke the release callback if present, then clear it.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an `ArrowArray` initialized per the Arrow C Data
+    /// Interface, or already released or zero-initialized with `release` set to
+    /// `None`.
+    pub(crate) unsafe fn release_if_set(&mut self) {
+        if let Some(release) = self.release {
+            // Safety: The caller upholds that `self` is a valid initialized
+            // `ArrowArray` whose `release` callback may be invoked once.
+            unsafe { release(self as *mut ArrowArray) };
             self.release = None;
         }
     }
@@ -3819,7 +3909,10 @@ unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *co
 ///
 /// `out` must be a valid, writable pointer to an `ArrowArrayStream`, normally a
 /// zeroed struct. On return `out` owns its data and must be freed through its
-/// `release` callback per the Arrow C Data Interface.
+/// `release` callback per the Arrow C Data Interface. Every chunk in `chunks`
+/// must match `schema` (`chunk.columns.len() == schema.num_fields()`), with one
+/// physical column matching every schema field, as required by all Arrow export
+/// entry points in this module.
 ///
 /// Every exported Dynamic column's routing buffers (`type_ids` indexing
 /// `children`, `u32::MAX` for NULL) must be internally consistent, as the
