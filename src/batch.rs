@@ -4,7 +4,7 @@ use crate::column::Column;
 use crate::schema::Schema;
 
 /// A batch of columnar data with schema.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ColBatch {
     pub schema: Schema,
     pub columns: Vec<Column>,
@@ -93,5 +93,10 @@ mod tests {
         assert_eq!(batch.num_rows, 3);
         assert_eq!(batch.num_columns(), 2);
         assert_eq!(batch.column_names(), vec!["a", "b"]);
+
+        let empty = ColBatch::default();
+        assert_eq!(empty.num_rows, 0);
+        assert_eq!(empty.num_columns(), 0);
+        assert_eq!(empty.schema.num_fields(), 0);
     }
 }

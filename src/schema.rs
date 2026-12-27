@@ -486,7 +486,7 @@ pub struct Field {
 }
 
 /// Schema describing the columns in a batch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schema {
     pub fields: Vec<Field>,
 }
@@ -877,6 +877,44 @@ fn escape_enum_name(name: &str) -> String {
 }
 
 impl ChType {
+    /// Canonical ClickHouse spelling for parameterless leaf types whose wire
+    /// name is a fixed ASCII constant.
+    ///
+    /// Returns `None` for any parameterized, wrapper, container, or alias type
+    /// (`DateTime('UTC')`, `Decimal`, `Nullable`, `Variant`, `Geo`, etc.), so
+    /// callers that need full parsing or round-trip formatting fall back to the
+    /// general path.
+    pub(crate) fn canonical_leaf_type_name(&self) -> Option<&'static str> {
+        match self {
+            ChType::Nothing => Some("Nothing"),
+            ChType::Bool => Some("Bool"),
+            ChType::Int8 => Some("Int8"),
+            ChType::Int16 => Some("Int16"),
+            ChType::Int32 => Some("Int32"),
+            ChType::Int64 => Some("Int64"),
+            ChType::Int128 => Some("Int128"),
+            ChType::Int256 => Some("Int256"),
+            ChType::UInt8 => Some("UInt8"),
+            ChType::UInt16 => Some("UInt16"),
+            ChType::UInt32 => Some("UInt32"),
+            ChType::UInt64 => Some("UInt64"),
+            ChType::UInt128 => Some("UInt128"),
+            ChType::UInt256 => Some("UInt256"),
+            ChType::Float32 => Some("Float32"),
+            ChType::Float64 => Some("Float64"),
+            ChType::BFloat16 => Some("BFloat16"),
+            ChType::Date => Some("Date"),
+            ChType::Date32 => Some("Date32"),
+            ChType::DateTime { timezone: None } => Some("DateTime"),
+            ChType::Time => Some("Time"),
+            ChType::String => Some("String"),
+            ChType::Uuid => Some("UUID"),
+            ChType::Ipv4 => Some("IPv4"),
+            ChType::Ipv6 => Some("IPv6"),
+            _ => None,
+        }
+    }
+
     /// Whether this type is nullable (wrapped in Nullable).
     pub fn is_nullable(&self) -> bool {
         matches!(self, ChType::Nullable(_))
@@ -954,6 +992,7 @@ mod tests {
 
     #[test]
     fn test_schema_construction() {
+        assert_eq!(Schema::default().num_fields(), 0);
         let schema = Schema::new(vec![
             Field {
                 name: "id".into(),
@@ -968,6 +1007,59 @@ mod tests {
         assert_eq!(schema.fields[0].name, "id");
         assert!(!schema.fields[0].ch_type.is_nullable());
         assert!(schema.fields[1].ch_type.is_nullable());
+    }
+
+    #[test]
+    fn canonical_leaf_type_names_match_display_and_parser() {
+        let leaves = [
+            ChType::Nothing,
+            ChType::Bool,
+            ChType::Int8,
+            ChType::Int16,
+            ChType::Int32,
+            ChType::Int64,
+            ChType::Int128,
+            ChType::Int256,
+            ChType::UInt8,
+            ChType::UInt16,
+            ChType::UInt32,
+            ChType::UInt64,
+            ChType::UInt128,
+            ChType::UInt256,
+            ChType::Float32,
+            ChType::Float64,
+            ChType::BFloat16,
+            ChType::Date,
+            ChType::Date32,
+            ChType::DateTime { timezone: None },
+            ChType::Time,
+            ChType::String,
+            ChType::Uuid,
+            ChType::Ipv4,
+            ChType::Ipv6,
+        ];
+        for ty in leaves {
+            let leaf = ty
+                .canonical_leaf_type_name()
+                .expect("expected canonical leaf name");
+            assert_eq!(leaf, ty.to_string());
+            assert_eq!(
+                crate::native::type_parser::parse_text_header(leaf),
+                Some(ty)
+            );
+        }
+        assert_eq!(
+            ChType::DateTime {
+                timezone: Some("UTC".into()),
+            }
+            .canonical_leaf_type_name(),
+            None
+        );
+        assert_eq!(
+            ChType::Nullable(Box::new(ChType::Int64)).canonical_leaf_type_name(),
+            None
+        );
+        assert_eq!(ChType::Geometry.canonical_leaf_type_name(), None);
     }
 
     #[test]

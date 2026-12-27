@@ -560,3 +560,33 @@ fn live_insert_upload_and_terminator_before_schema() {
         assert_live_rows(&rows, &batch(&[(13, "user_1"), (79, "user_2")]));
     }
 }
+
+#[test]
+fn captured_compressed_insert_block_and_swap_output_match_wire_captures() {
+    let large = "x".repeat(1_100_000);
+    for capture in CAPTURES {
+        if capture.schema.is_empty() {
+            continue;
+        }
+        let mut connection = start(capture);
+        let schema = feed(&mut connection, capture.schema, usize::MAX);
+        assert_schema(&schema);
+        let mut write_buf = Vec::new();
+        for (index, captured) in capture.blocks.iter().enumerate() {
+            let rows = match (capture.label, index) {
+                ("multi", 0) => vec![(13, "user_1")],
+                ("multi", 1) => vec![(79, large.as_str())],
+                ("rejected", 0) => vec![(179, "rejected")],
+                _ => panic!("unexpected capture block"),
+            };
+            connection.insert_block(&batch(&rows)).unwrap();
+            connection.swap_output(&mut write_buf);
+            assert_eq!(write_buf, *captured, "{} block {index}", capture.label);
+            connection.swap_output(&mut write_buf);
+            assert!(write_buf.is_empty());
+        }
+        connection.finish_insert().unwrap();
+        connection.swap_output(&mut write_buf);
+        assert_eq!(write_buf, capture.finish, "{}", capture.label);
+    }
+}

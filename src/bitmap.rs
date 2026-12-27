@@ -43,8 +43,21 @@ impl Bitmap {
     /// ClickHouse sends 1 byte per row: 0x00 = valid, 0x01 = null.
     /// Arrow uses bit-packed: 1 = valid, 0 = null.
     pub fn from_ch_null_map(null_bytes: &[u8]) -> Self {
+        let mut bm = Self::empty();
+        bm.fill_from_ch_null_map(null_bytes);
+        bm
+    }
+
+    /// Populate this bitmap in place from a ClickHouse null map, reusing the
+    /// backing byte allocation.
+    ///
+    /// ClickHouse sends 1 byte per row (`0x00` = valid, nonzero = null). Packs
+    /// into Arrow's LSB-first validity layout (`1` = valid, `0` = null), leaving
+    /// trailing unused bits in the final byte clear (`0`).
+    pub(crate) fn fill_from_ch_null_map(&mut self, null_bytes: &[u8]) {
         let len = null_bytes.len();
-        let mut buffer = Vec::with_capacity(len.div_ceil(8));
+        self.buffer.clear();
+        self.buffer.reserve(len.div_ceil(8));
 
         // Pack 8 wire bytes into one bitmap byte at a time. Building each output
         // byte in a register from 8 inputs (branchless `(b == 0) as u8`) avoids
@@ -61,7 +74,7 @@ impl Bitmap {
                 | (((c[5] == 0) as u8) << 5)
                 | (((c[6] == 0) as u8) << 6)
                 | (((c[7] == 0) as u8) << 7);
-            buffer.push(byte);
+            self.buffer.push(byte);
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
@@ -69,10 +82,27 @@ impl Bitmap {
             for (k, &b) in rem.iter().enumerate() {
                 byte |= ((b == 0) as u8) << k;
             }
-            buffer.push(byte);
+            self.buffer.push(byte);
         }
 
-        Self { buffer, len }
+        self.len = len;
+    }
+
+    /// Create an empty bitmap with zero bits and no allocation.
+    pub(crate) fn empty() -> Self {
+        Self {
+            buffer: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Clear the bitmap to zero bits, reserve bytes for `num_bits`, and expose
+    /// the raw buffer and bit length for in-place packing.
+    pub(crate) fn reset_for_packing(&mut self, num_bits: usize) -> (&mut Vec<u8>, &mut usize) {
+        self.buffer.clear();
+        self.len = 0;
+        self.buffer.reserve(num_bits.div_ceil(8));
+        (&mut self.buffer, &mut self.len)
     }
 
     /// Check if the value at `index` is valid (not null).
@@ -202,5 +232,25 @@ mod tests {
             Bitmap::from_ch_null_map(&[1; 9]),
             Bitmap::from_ch_null_map(&[1, 1, 1, 1, 1, 1, 1, 1, 0])
         );
+    }
+
+    #[test]
+    fn test_fill_from_ch_null_map_reuses_capacity_and_clears_trailing_bits() {
+        let mut bm = Bitmap::from_ch_null_map(&[0x00; 79]);
+        let ptr = bm.as_bytes().as_ptr();
+        let cap = bm.buffer.capacity();
+
+        // Shrink to a non-byte-aligned length and verify trailing bits are 0.
+        bm.fill_from_ch_null_map(&[0x00, 0x01, 0x00, 0x00, 0x01]);
+        assert_eq!(bm.len(), 5);
+        assert_eq!(bm.null_count(), 2);
+        assert_eq!(bm.as_bytes(), &[0b0000_1101]);
+        assert_eq!(bm.as_bytes().as_ptr(), ptr);
+        assert_eq!(bm.buffer.capacity(), cap);
+
+        // Shrink to empty while keeping capacity.
+        bm.fill_from_ch_null_map(&[]);
+        assert!(bm.is_empty());
+        assert_eq!(bm.buffer.capacity(), cap);
     }
 }

@@ -2,6 +2,8 @@
 //! against its declared `ChType` before any bytes are written. The byte writers
 //! live in encode/mod.rs.
 
+use std::borrow::Cow;
+
 use crate::batch::ColBatch;
 use crate::column::{
     variant_child_counts, AggregateStateColumn, ArrayColumn, Column, DecimalColumn,
@@ -22,6 +24,11 @@ use crate::schema::{ChType, Field, QBitElementType, GEOMETRY_EXPANSION_DEPTH};
 
 use super::{column_error, is_encodable, json_uses_flattened, EncodeError, EncodeOptions};
 
+pub(super) struct ValidatedBlock {
+    pub(super) rendered_headers: Vec<Cow<'static, str>>,
+    pub(super) string_varint_extra: usize,
+}
+
 /// Validate that `batch` can be encoded, without writing anything. Every rejection
 /// condition lives here, so a caller can validate a whole [`ChunkedBatch`] up front
 /// (see [`encode_chunked`]) and then write every block knowing none will fail
@@ -31,7 +38,11 @@ use super::{column_error, is_encodable, json_uses_flattened, EncodeError, Encode
 /// shared-less `Dynamic` column encodes as FLATTENED only when
 /// [`EncodeOptions::flattened_dynamic`] is set, and the V1/V2 fallback has
 /// count limits FLATTENED does not.
-pub(super) fn validate_block(batch: &ColBatch, options: &EncodeOptions) -> Result<(), EncodeError> {
+pub(super) fn validate_block(
+    batch: &ColBatch,
+    options: &EncodeOptions,
+    retain_text_headers: bool,
+) -> Result<ValidatedBlock, EncodeError> {
     let num_cols = batch.schema.num_fields();
     if num_cols != batch.columns.len() {
         return Err(EncodeError::InconsistentBatch {
@@ -41,10 +52,44 @@ pub(super) fn validate_block(batch: &ColBatch, options: &EncodeOptions) -> Resul
             ),
         });
     }
-    for (field, column) in batch.schema.fields.iter().zip(&batch.columns) {
-        validate_column(field, column, batch.num_rows, options, 0)?;
+    let mut rendered_headers: Vec<Cow<'static, str>> = Vec::new();
+    let mut string_varint_extra = 0usize;
+    for (col_idx, (field, column)) in batch.schema.fields.iter().zip(&batch.columns).enumerate() {
+        if let Some(header) = validate_column(
+            field,
+            column,
+            batch.num_rows,
+            options,
+            0,
+            retain_text_headers,
+            &mut string_varint_extra,
+        )? {
+            match header {
+                Cow::Borrowed(leaf) => {
+                    if !rendered_headers.is_empty() {
+                        rendered_headers.push(Cow::Borrowed(leaf));
+                    }
+                }
+                Cow::Owned(rendered) => {
+                    if rendered_headers.is_empty() {
+                        rendered_headers.reserve_exact(num_cols);
+                        for prev in &batch.schema.fields[..col_idx] {
+                            let prev_header = match prev.ch_type.canonical_leaf_type_name() {
+                                Some(leaf) => Cow::Borrowed(leaf),
+                                None => Cow::Owned(prev.ch_type.to_string()),
+                            };
+                            rendered_headers.push(prev_header);
+                        }
+                    }
+                    rendered_headers.push(Cow::Owned(rendered));
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(ValidatedBlock {
+        rendered_headers,
+        string_varint_extra,
+    })
 }
 
 /// Validate one column against its field and the block row count.
@@ -67,13 +112,17 @@ fn validate_column<'a>(
     num_rows: usize,
     options: &EncodeOptions,
     depth: usize,
-) -> Result<(), EncodeError> {
+    retain_root_header: bool,
+    string_varint_extra: &mut usize,
+) -> Result<Option<Cow<'static, str>>, EncodeError> {
     // A scalar or leaf column validates without descending, so the worklist
     // stays empty and never allocates. The root starts in `next`; only container
     // validators push onto `work`. `next` holds the root once, is drained on the
     // first iteration, and is never refilled, so the LIFO pop order (which the
     // reversed child pushes rely on) is preserved exactly.
     let mut work: Vec<ValidationTask> = Vec::new();
+    let mut root_header: Option<Cow<'static, str>> = None;
+    let mut is_root = true;
     let mut next = Some(ValidationTask {
         field: ValidationField::Borrowed(field),
         column,
@@ -81,16 +130,23 @@ fn validate_column<'a>(
         depth,
     });
     while let Some(task) = next.take().or_else(|| work.pop()) {
-        validate_column_once(
+        let capture = is_root && retain_root_header;
+        is_root = false;
+        let header = validate_column_once(
             task.field.as_ref(),
             task.column,
             task.num_rows,
             options,
             task.depth,
+            capture,
             &mut work,
+            string_varint_extra,
         )?;
+        if capture {
+            root_header = header;
+        }
     }
-    Ok(())
+    Ok(root_header)
 }
 
 enum ValidationField<'a> {
@@ -114,14 +170,17 @@ struct ValidationTask<'a> {
     depth: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_column_once<'a>(
     field: &Field,
     column: &'a Column,
     num_rows: usize,
     options: &EncodeOptions,
     depth: usize,
+    capture_header: bool,
     work: &mut Vec<ValidationTask<'a>>,
-) -> Result<(), EncodeError> {
+    string_varint_extra: &mut usize,
+) -> Result<Option<Cow<'static, str>>, EncodeError> {
     // Bound the declared type's nesting depth before anything walks it.
     // Encode input is caller-constructed and never passes through
     // `parse_ch_type`'s depth cap, and `column_variant_matches`, `is_encodable`,
@@ -215,17 +274,22 @@ fn validate_column_once<'a>(
     // parameter on a supported type, which `InconsistentBatch` describes correctly.
     // This validates the type inside a `Nullable` wrapper too, since
     // `Display`/`parse` are total on the wrapper.
-    let rendered = field.ch_type.to_string();
-    if parse_text_header(&rendered).as_ref() != Some(&field.ch_type) {
-        let reason = if parse_wire_type(&rendered).as_ref() == Some(&field.ch_type) {
-            "has unsorted JSON SKIP REGEXP entries, which must be sorted for Native block encoding"
-        } else {
-            "does not round-trip through the type parser"
-        };
-        return Err(EncodeError::InconsistentBatch {
-            detail: format!("column {:?} type {rendered} {reason}", field.name),
-        });
-    }
+    let rendered_header = if let Some(leaf) = field.ch_type.canonical_leaf_type_name() {
+        capture_header.then_some(Cow::Borrowed(leaf))
+    } else {
+        let rendered = field.ch_type.to_string();
+        if parse_text_header(&rendered).as_ref() != Some(&field.ch_type) {
+            let reason = if parse_wire_type(&rendered).as_ref() == Some(&field.ch_type) {
+                "has unsorted JSON SKIP REGEXP entries, which must be sorted for Native block encoding"
+            } else {
+                "does not round-trip through the type parser"
+            };
+            return Err(EncodeError::InconsistentBatch {
+                detail: format!("column {:?} type {rendered} {reason}", field.name),
+            });
+        }
+        capture_header.then_some(Cow::Owned(rendered))
+    };
 
     // The round-trip check above does NOT catch a `DateTime`/`DateTime64` timezone
     // that contains a single quote. `ChType::Display` renders the timezone
@@ -340,7 +404,16 @@ fn validate_column_once<'a>(
     }
 
     if let (ChType::Dynamic { max_types }, Column::Dynamic(c)) = (value_type, column) {
-        validate_dynamic(field, *max_types, c, num_rows, options, depth, work)?;
+        validate_dynamic(
+            field,
+            *max_types,
+            c,
+            num_rows,
+            options,
+            depth,
+            work,
+            string_varint_extra,
+        )?;
     }
 
     if let (
@@ -363,6 +436,7 @@ fn validate_column_once<'a>(
             options,
             depth,
             work,
+            string_varint_extra,
         )?;
     }
 
@@ -420,7 +494,7 @@ fn validate_column_once<'a>(
     // row. Validate the Arrow offset invariants so a hand-built column cannot make
     // that slice panic or silently drop leading/trailing bytes.
     if let (ChType::String, Column::Utf8(c)) = (value_type, column) {
-        validate_utf8_column(field, c, num_rows)?;
+        validate_utf8_column(field, c, num_rows, string_varint_extra)?;
     }
 
     if let (ChType::AggregateFunction { .. }, Column::AggregateState(c)) = (value_type, column) {
@@ -432,7 +506,7 @@ fn validate_column_once<'a>(
         }
     }
 
-    Ok(())
+    Ok(rendered_header)
 }
 
 /// Reject a `SimpleAggregateFunction` whose function-name spelling is not a bare
@@ -518,50 +592,55 @@ fn validate_saf_func_spellings(field: &Field, ch_type: &ChType) -> Result<(), En
 /// unvisited sibling) and time is linear in the number of type nodes.
 pub(crate) fn type_depth(ch_type: &ChType) -> usize {
     let mut max_depth = 0usize;
-    let mut work: Vec<(&ChType, usize)> = vec![(ch_type, 0)];
-    while let Some((current, depth)) = work.pop() {
+    let mut next = Some((ch_type, 0usize));
+    let mut stack: Vec<(&ChType, usize)> = Vec::new();
+    while let Some((ty, depth)) = next.take().or_else(|| stack.pop()) {
         max_depth = max_depth.max(depth);
-        match current {
-            ChType::Nullable(inner) | ChType::LowCardinality(inner) | ChType::Array(inner) => {
-                work.push((inner, depth + 1));
+        match ty {
+            // Single-child wrappers and `SimpleAggregateFunction` step through
+            // `next` while `stack` is empty so non-branching types perform zero
+            // heap allocations. `SimpleAggregateFunction` charges one level,
+            // matching the decode parser so decode-accept and encode-accept stay
+            // in exact agreement while bounding nested SAF chains.
+            ChType::Nullable(inner)
+            | ChType::LowCardinality(inner)
+            | ChType::Array(inner)
+            | ChType::SimpleAggregateFunction { inner, .. } => {
+                if stack.is_empty() {
+                    next = Some((inner, depth + 1));
+                } else {
+                    stack.push((inner, depth + 1));
+                }
             }
             ChType::Tuple(elements) => {
                 for (_, element_type) in elements {
-                    work.push((element_type, depth + 1));
+                    stack.push((element_type, depth + 1));
                 }
             }
             ChType::Map(key, value) => {
-                work.push((key, depth + 1));
-                work.push((value, depth + 1));
+                stack.push((key, depth + 1));
+                stack.push((value, depth + 1));
             }
             ChType::Variant(alternatives) => {
                 for alternative in alternatives {
-                    work.push((alternative, depth + 1));
+                    stack.push((alternative, depth + 1));
                 }
             }
             ChType::AggregateFunction { arguments, .. } => {
                 for argument in arguments {
-                    work.push((argument, depth + 1));
+                    stack.push((argument, depth + 1));
                 }
             }
             // Name-decoration aliases contribute the depth of the physical type
             // they delegate to, so a geo/Nested alias near the cap is not
             // under-counted (a MultiPolygon expands to four Array/Tuple levels).
-            // `SimpleAggregateFunction` charges one level (parse it at `depth + 1`
-            // for its inner), matching the decode parser: SAF expands via one
-            // extra decode recursion frame, and charging it the same on both sides
-            // keeps decode-accept and encode-accept in exact agreement while
-            // bounding a hostile chain of nested SAFs. `Nested` expands to
-            // `Array(Tuple(fields))`, two wrapper levels above each field. Geo
-            // expands to a fixed constant nesting ([`GeoKind::expansion_depth`],
-            // the depth of `underlying_type`), so its token is charged that many
-            // levels directly, the same constant the decode parser charges.
-            ChType::SimpleAggregateFunction { inner, .. } => {
-                work.push((inner, depth + 1));
-            }
+            // `Nested` expands to `Array(Tuple(fields))`, two wrapper levels
+            // above each field. Geo expands to a fixed constant nesting
+            // ([`GeoKind::expansion_depth`], the depth of `underlying_type`),
+            // matching the decode parser.
             ChType::Nested(fields) => {
                 for (_, field_type) in fields {
-                    work.push((field_type, depth + 2));
+                    stack.push((field_type, depth + 2));
                 }
             }
             ChType::Geo(kind) => {
@@ -575,7 +654,7 @@ pub(crate) fn type_depth(ch_type: &ChType) -> usize {
             // recursion, so a nested-JSON type near the cap is not under-counted.
             ChType::Json { typed_paths, .. } => {
                 for (_, ty) in typed_paths {
-                    work.push((ty, depth + 1));
+                    stack.push((ty, depth + 1));
                 }
             }
             _ => {}
@@ -829,6 +908,27 @@ fn validate_offsets<O: Offset>(
     content_len: usize,
     num_rows: usize,
 ) -> Result<(), EncodeError> {
+    validate_offsets_with(
+        field,
+        label,
+        content_label,
+        offsets,
+        content_len,
+        num_rows,
+        |_, _| {},
+    )
+}
+
+#[inline]
+fn validate_offsets_with<O: Offset>(
+    field: &Field,
+    label: &str,
+    content_label: &str,
+    offsets: &[O],
+    content_len: usize,
+    num_rows: usize,
+    mut on_pair: impl FnMut(O, O),
+) -> Result<(), EncodeError> {
     let reject = |detail: String| Err(EncodeError::InconsistentBatch { detail });
 
     // A zero-row column carries no content and either the single sentinel `[0]`
@@ -871,6 +971,7 @@ fn validate_offsets<O: Offset>(
                 field.name, pair[0], pair[1]
             ));
         }
+        on_pair(pair[0], pair[1]);
     }
     // The final offset must cover the content buffer exactly.
     let end = offsets[num_rows];
@@ -1453,6 +1554,7 @@ fn validate_variant_layout(
 /// SharedVariant, so the V1/V2 count limits apply to it too. Both shapes use
 /// occurrence-ordinal dense offsets, permitting the body writer to emit one
 /// routing run followed by one bulk body per child with no materialization.
+#[allow(clippy::too_many_arguments)]
 fn validate_dynamic<'a>(
     field: &Field,
     max_types: u8,
@@ -1461,6 +1563,7 @@ fn validate_dynamic<'a>(
     options: &EncodeOptions,
     depth: usize,
     work: &mut Vec<ValidationTask<'a>>,
+    string_varint_extra: &mut usize,
 ) -> Result<(), EncodeError> {
     let reject = |detail: String| Err(EncodeError::InconsistentBatch { detail });
 
@@ -1648,7 +1751,7 @@ fn validate_dynamic<'a>(
                         field.name
                     ));
                 }
-                validate_utf8_column(field, values, expected)?;
+                validate_utf8_column(field, values, expected, string_varint_extra)?;
             }
         }
     }
@@ -1683,6 +1786,7 @@ fn validate_json<'a>(
     options: &EncodeOptions,
     depth: usize,
     work: &mut Vec<ValidationTask<'a>>,
+    string_varint_extra: &mut usize,
 ) -> Result<(), EncodeError> {
     let reject = |detail: String| Err(EncodeError::InconsistentBatch { detail });
 
@@ -1701,7 +1805,7 @@ fn validate_json<'a>(
                     field.name
                 ));
             }
-            return validate_utf8_column(field, values, num_rows);
+            return validate_utf8_column(field, values, num_rows, string_varint_extra);
         }
         JsonBody::Structured(structured) => structured,
     };
@@ -1783,6 +1887,7 @@ fn validate_json<'a>(
             options,
             depth + 1,
             work,
+            string_varint_extra,
         )?;
     }
 
@@ -1818,8 +1923,18 @@ fn validate_json<'a>(
         ));
     }
     let shared_pairs = structured.shared_paths.len();
-    validate_utf8_column(field, &structured.shared_paths, shared_pairs)?;
-    validate_utf8_column(field, &structured.shared_values, shared_pairs)?;
+    validate_utf8_column(
+        field,
+        &structured.shared_paths,
+        shared_pairs,
+        string_varint_extra,
+    )?;
+    validate_utf8_column(
+        field,
+        &structured.shared_values,
+        shared_pairs,
+        string_varint_extra,
+    )?;
     Ok(())
 }
 
@@ -1978,30 +2093,62 @@ fn validate_aggregate_state_column(
     Ok(())
 }
 
-/// Validate a `Utf8Column`'s Arrow offsets before its body is written.
+/// Validate a `Utf8Column`'s Arrow offsets before its body is written, and
+/// accumulate any varint length bytes beyond the 1-byte per-row base into
+/// `string_varint_extra`.
 ///
 /// [`encode_string_data`] slices `data[offsets[i]..offsets[i+1]]` per row, so a
 /// caller-constructed column with non-monotonic offsets, an offset past
 /// `data.len()`, or a negative offset (which `as usize` wraps to a huge value)
 /// would panic mid-write, and offsets that do not cover `data` exactly would
 /// silently drop leading or trailing bytes from the wire. `Column` fields are
-/// public and bindings build these by hand for the insert path, so the shared
-/// [`validate_offsets`] guard rejects all of these as
-/// [`EncodeError::InconsistentBatch`] rather than trust the buffer. `String`
-/// carries no per-type extras beyond the offset invariants, so this is a thin
-/// wrapper over that guard. This is O(num_rows) once per column, off the
-/// per-byte write path.
+/// public and bindings build these by hand for the insert path, so all of these
+/// are rejected as [`EncodeError::InconsistentBatch`] rather than trusting the
+/// buffer. Folding the `>= 128` varint byte sum into this single pass lets
+/// `CountingSink` count every `Utf8Column` in `O(1)` without walking `offsets`
+/// a second time.
 fn validate_utf8_column(
     field: &Field,
     col: &Utf8Column,
     num_rows: usize,
+    string_varint_extra: &mut usize,
 ) -> Result<(), EncodeError> {
-    validate_offsets(
+    if num_rows == 0 || col.data.len() < 128 {
+        return validate_offsets(
+            field,
+            "String",
+            "data bytes",
+            &col.offsets,
+            col.data.len(),
+            num_rows,
+        );
+    }
+
+    let mut extra = 0usize;
+    validate_offsets_with(
         field,
         "String",
         "data bytes",
         &col.offsets,
         col.data.len(),
         num_rows,
-    )
+        |start, end| {
+            // `offsets[0] == 0` and monotonic `start <= end` guarantee
+            // `0 <= start <= end <= i32::MAX`, so `end - start` cannot
+            // overflow `i32` and fits in at most 5 varint bytes (<= 4 extra).
+            let len = (end - start) as u32;
+            extra += usize::from(len >= (1 << 7))
+                + usize::from(len >= (1 << 14))
+                + usize::from(len >= (1 << 21))
+                + usize::from(len >= (1 << 28));
+        },
+    )?;
+
+    *string_varint_extra =
+        string_varint_extra
+            .checked_add(extra)
+            .ok_or_else(|| EncodeError::InconsistentBatch {
+                detail: "encoded block byte length overflows usize".into(),
+            })?;
+    Ok(())
 }

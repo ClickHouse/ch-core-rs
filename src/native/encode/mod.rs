@@ -30,6 +30,8 @@
 //! other column type returns [`EncodeError::UnsupportedType`] until its encoder
 //! lands, the same one-type-at-a-time growth the decode path follows.
 
+use std::borrow::Cow;
+
 use crate::batch::{ChunkedBatch, ColBatch};
 use crate::column::{
     ArrayColumn, BoolColumn, Column, DecimalColumn, DictionaryColumn, DynamicChild, DynamicColumn,
@@ -56,7 +58,7 @@ use validate::validate_block;
 
 /// Options for Native format encoding, the mirror of
 /// [`super::decode::DecodeOptions`].
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct EncodeOptions {
     /// Negotiated protocol revision the produced Native stream targets. It gates
@@ -141,6 +143,283 @@ fn ensure_supported_protocol_revision(revision: u64) -> Result<(), EncodeError> 
     Ok(())
 }
 
+/// Internal byte-output abstraction shared between the exact byte-counting pass
+/// (`CountingSink`) and the actual wire writer (`Vec<u8>`), so length
+/// calculation and serialization traverse the exact same code path.
+pub(crate) trait EncodeSink {
+    const COUNT_ONLY: bool;
+
+    fn reserve(&mut self, additional: usize);
+    fn push_byte(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn put_repeated(&mut self, count: usize, byte: u8);
+    fn allocate_zeroed(&mut self, count: usize) -> &mut [u8];
+    fn write_varint(&mut self, value: u64);
+    fn add_bytes(&mut self, count: usize);
+    fn count_elements(&mut self, count: usize, elem_size: usize);
+}
+
+#[inline]
+const fn varint_len(value: u64) -> usize {
+    if value == 0 {
+        1
+    } else {
+        (64 - value.leading_zeros() as usize).div_ceil(7)
+    }
+}
+
+impl EncodeSink for Vec<u8> {
+    const COUNT_ONLY: bool = false;
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        Vec::reserve(self, additional);
+    }
+
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+
+    #[inline]
+    fn put_repeated(&mut self, count: usize, byte: u8) {
+        self.resize(self.len() + count, byte);
+    }
+
+    #[inline]
+    fn allocate_zeroed(&mut self, count: usize) -> &mut [u8] {
+        let start = self.len();
+        self.resize(start + count, 0);
+        &mut self[start..]
+    }
+
+    #[inline]
+    fn write_varint(&mut self, value: u64) {
+        write_varint(self, value);
+    }
+
+    #[inline]
+    fn add_bytes(&mut self, _count: usize) {
+        unreachable!("add_bytes is only used when S::COUNT_ONLY is true");
+    }
+
+    #[inline]
+    fn count_elements(&mut self, _count: usize, _elem_size: usize) {
+        unreachable!("count_elements is only used when S::COUNT_ONLY is true");
+    }
+}
+
+#[derive(Default)]
+struct CountingSink {
+    len: usize,
+    overflow: bool,
+}
+
+impl CountingSink {
+    fn finish(self) -> Result<usize, EncodeError> {
+        if self.overflow {
+            Err(EncodeError::InconsistentBatch {
+                detail: "encoded block byte length overflows usize".into(),
+            })
+        } else {
+            Ok(self.len)
+        }
+    }
+}
+
+impl EncodeSink for CountingSink {
+    const COUNT_ONLY: bool = true;
+
+    #[inline]
+    fn reserve(&mut self, _additional: usize) {}
+
+    #[inline]
+    fn push_byte(&mut self, _byte: u8) {
+        self.add_bytes(1);
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.add_bytes(bytes.len());
+    }
+
+    #[inline]
+    fn put_repeated(&mut self, count: usize, _byte: u8) {
+        self.add_bytes(count);
+    }
+
+    #[inline]
+    fn allocate_zeroed(&mut self, _count: usize) -> &mut [u8] {
+        unreachable!("allocate_zeroed is only used when S::COUNT_ONLY is false");
+    }
+
+    #[inline]
+    fn write_varint(&mut self, value: u64) {
+        self.add_bytes(varint_len(value));
+    }
+
+    #[inline]
+    fn add_bytes(&mut self, count: usize) {
+        match self.len.checked_add(count) {
+            Some(next) => self.len = next,
+            None => self.overflow = true,
+        }
+    }
+
+    #[inline]
+    fn count_elements(&mut self, count: usize, elem_size: usize) {
+        match count.checked_mul(elem_size) {
+            Some(bytes) => self.add_bytes(bytes),
+            None => self.overflow = true,
+        }
+    }
+}
+
+/// Validated, pre-measured Native block ready to be written into an output
+/// buffer in a single pass without repeating validation, header rendering, or
+/// byte counting.
+///
+/// Construct via [`prepare_encode_block`] (textual type headers) or
+/// [`prepare_encode_block_binary_types`] (binary data-type descriptors), check
+/// [`Self::encoded_len`] against block limits or pre-reserve framing capacity,
+/// and call [`Self::encode_into`] to write the framed Native block.
+#[derive(Debug)]
+#[must_use = "a PreparedBlock writes no bytes until encode_into is called"]
+pub struct PreparedBlock<'a> {
+    batch: &'a ColBatch,
+    options: &'a EncodeOptions,
+    rendered_headers: Vec<Cow<'static, str>>,
+    exact_len: usize,
+    types_in_binary_format: bool,
+}
+
+impl PreparedBlock<'_> {
+    /// Exact wire byte length that [`Self::encode_into`] will append.
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        self.exact_len
+    }
+
+    /// Append the validated Native block to `out` without re-running block
+    /// validation or byte counting.
+    ///
+    /// Existing bytes in `out` are preserved on both `Ok` and `Err`. When `out`
+    /// is empty, capacity is reserved via `reserve_exact`; when `out` is
+    /// non-empty, `reserve` is used (a no-op when the caller has already
+    /// reserved at least [`Self::encoded_len`] spare bytes).
+    pub fn encode_into(self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if out.is_empty() {
+            out.reserve_exact(self.exact_len);
+        } else {
+            out.reserve(self.exact_len);
+        }
+        let headers_ref =
+            (!self.types_in_binary_format).then_some(self.rendered_headers.as_slice());
+        let start = out.len();
+        if let Err(err) = write_block_into(
+            out,
+            self.batch,
+            self.options,
+            self.types_in_binary_format,
+            headers_ref,
+        ) {
+            out.truncate(start);
+            return Err(err);
+        }
+        debug_assert_eq!(out.len() - start, self.exact_len);
+        Ok(())
+    }
+}
+
+/// Validate `batch` and compute its exact Native block byte length at
+/// `options.protocol_revision` with textual type headers, returning a
+/// [`PreparedBlock`] for single-pass writing via [`PreparedBlock::encode_into`].
+pub fn prepare_encode_block<'a>(
+    batch: &'a ColBatch,
+    options: &'a EncodeOptions,
+) -> Result<PreparedBlock<'a>, EncodeError> {
+    prepare_encode_block_impl(batch, options, false)
+}
+
+/// Binary-type-header counterpart of [`prepare_encode_block`]. See
+/// [`encode_block_binary_types`].
+pub fn prepare_encode_block_binary_types<'a>(
+    batch: &'a ColBatch,
+    options: &'a EncodeOptions,
+) -> Result<PreparedBlock<'a>, EncodeError> {
+    prepare_encode_block_impl(batch, options, true)
+}
+
+fn prepare_encode_block_impl<'a>(
+    batch: &'a ColBatch,
+    options: &'a EncodeOptions,
+    types_in_binary_format: bool,
+) -> Result<PreparedBlock<'a>, EncodeError> {
+    ensure_supported_protocol_revision(options.protocol_revision)?;
+    let validated = validate_block(batch, options, !types_in_binary_format)?;
+    let headers_ref = (!types_in_binary_format).then_some(validated.rendered_headers.as_slice());
+    let exact_len = count_validated_block_len(
+        batch,
+        options,
+        types_in_binary_format,
+        headers_ref,
+        validated.string_varint_extra,
+    )?;
+    Ok(PreparedBlock {
+        batch,
+        options,
+        rendered_headers: validated.rendered_headers,
+        exact_len,
+        types_in_binary_format,
+    })
+}
+
+/// Compute the exact wire byte length of `batch` encoded as one Native block at
+/// `options.protocol_revision` with textual type headers.
+///
+/// Validates `batch` with the same checks as [`encode_block`] before counting.
+/// When the block will also be written immediately afterwards, prefer
+/// [`prepare_encode_block`] to avoid repeating validation and counting.
+pub fn encoded_block_len(batch: &ColBatch, options: &EncodeOptions) -> Result<usize, EncodeError> {
+    Ok(prepare_encode_block(batch, options)?.encoded_len())
+}
+
+/// Compute the exact wire byte length of `batch` encoded as one Native block
+/// using binary data-type descriptors. See [`encode_block_binary_types`] and
+/// [`prepare_encode_block_binary_types`].
+pub fn encoded_block_len_binary_types(
+    batch: &ColBatch,
+    options: &EncodeOptions,
+) -> Result<usize, EncodeError> {
+    Ok(prepare_encode_block_binary_types(batch, options)?.encoded_len())
+}
+
+fn count_validated_block_len(
+    batch: &ColBatch,
+    options: &EncodeOptions,
+    types_in_binary_format: bool,
+    rendered_headers: Option<&[Cow<'static, str>]>,
+    string_varint_extra: usize,
+) -> Result<usize, EncodeError> {
+    let mut sink = CountingSink::default();
+    if batch.num_rows > 0 {
+        sink.add_bytes(string_varint_extra);
+    }
+    write_block_into(
+        &mut sink,
+        batch,
+        options,
+        types_in_binary_format,
+        rendered_headers,
+    )?;
+    sink.finish()
+}
+
 /// Encode a single batch as one Native block, framed for `options.protocol_revision`.
 ///
 /// The result is a complete, standalone Native block: the optional `BlockInfo`
@@ -154,7 +433,7 @@ fn ensure_supported_protocol_revision(revision: u64) -> Result<(), EncodeError> 
 /// than emitting a header for a type it cannot write rows of.
 pub fn encode_block(batch: &ColBatch, options: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
     let mut buf = Vec::new();
-    encode_block_into(&mut buf, batch, options, false)?;
+    encode_block_into(batch, options, &mut buf)?;
     Ok(buf)
 }
 
@@ -167,8 +446,34 @@ pub fn encode_block_binary_types(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, EncodeError> {
     let mut buf = Vec::new();
-    encode_block_into(&mut buf, batch, options, true)?;
+    encode_block_binary_types_into(batch, options, &mut buf)?;
     Ok(buf)
+}
+
+/// Append one framed Native block for `batch` (with textual type headers) to
+/// `out`, pre-reserving the exact encoded byte count before writing.
+///
+/// Existing bytes in `out` are preserved on both `Ok` and `Err`. When `out` is
+/// empty, capacity is reserved via `reserve_exact` so no trailing slack is
+/// over-allocated; when `out` is non-empty, `reserve` is used so repeated
+/// appends stay amortized `O(N)`.
+pub fn encode_block_into(
+    batch: &ColBatch,
+    options: &EncodeOptions,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    prepare_encode_block(batch, options)?.encode_into(out)
+}
+
+/// Append one framed Native block for `batch` (with binary data-type
+/// descriptors) to `out`, pre-reserving the exact encoded byte count before
+/// writing. See [`encode_block_into`] and [`encode_block_binary_types`].
+pub fn encode_block_binary_types_into(
+    batch: &ColBatch,
+    options: &EncodeOptions,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    prepare_encode_block_binary_types(batch, options)?.encode_into(out)
 }
 
 /// Encode every block of a [`ChunkedBatch`] back to Native bytes, one Native
@@ -185,25 +490,7 @@ pub fn encode_chunked(
     batch: &ChunkedBatch,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, EncodeError> {
-    ensure_supported_protocol_revision(options.protocol_revision)?;
-
-    // Validate every chunk before writing anything: each chunk must carry the
-    // batch's schema (an inconsistent chunk would encode a stream the server
-    // rejects mid-insert) and pass its own per-column checks. Doing this up front
-    // means a rejected `ChunkedBatch` leaves no partial stream behind.
-    for (i, chunk) in batch.chunks.iter().enumerate() {
-        if chunk.schema != batch.schema {
-            return Err(EncodeError::InconsistentBatch {
-                detail: format!("chunk {i} schema differs from the batch schema"),
-            });
-        }
-        validate_block(chunk, options)?;
-    }
-    let mut buf = Vec::new();
-    for chunk in &batch.chunks {
-        write_block_into(&mut buf, chunk, options, false)?;
-    }
-    Ok(buf)
+    encode_chunked_impl(batch, options, false)
 }
 
 /// Encode all chunks with binary data-type descriptors. See
@@ -212,37 +499,66 @@ pub fn encode_chunked_binary_types(
     batch: &ChunkedBatch,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_chunked_impl(batch, options, true)
+}
+
+fn encode_chunked_impl(
+    batch: &ChunkedBatch,
+    options: &EncodeOptions,
+    types_in_binary_format: bool,
+) -> Result<Vec<u8>, EncodeError> {
     ensure_supported_protocol_revision(options.protocol_revision)?;
 
+    // Validate every chunk before writing anything: each chunk must carry the
+    // batch's schema (an inconsistent chunk would encode a stream the server
+    // rejects mid-insert) and pass its own per-column checks. Doing this up front
+    // means a rejected `ChunkedBatch` leaves no partial stream behind.
+    let mut shared_headers: Option<Vec<Cow<'static, str>>> = None;
+    let mut chunk_string_extras = Vec::with_capacity(batch.chunks.len());
     for (i, chunk) in batch.chunks.iter().enumerate() {
         if chunk.schema != batch.schema {
             return Err(EncodeError::InconsistentBatch {
                 detail: format!("chunk {i} schema differs from the batch schema"),
             });
         }
-        validate_block(chunk, options)?;
+        let retain = !types_in_binary_format && shared_headers.is_none();
+        let validated = validate_block(chunk, options, retain)?;
+        if retain {
+            shared_headers = Some(validated.rendered_headers);
+        }
+        chunk_string_extras.push(validated.string_varint_extra);
     }
-    let mut buf = Vec::new();
-    for chunk in &batch.chunks {
-        write_block_into(&mut buf, chunk, options, true)?;
-    }
-    Ok(buf)
-}
 
-/// Append one framed Native block for `batch` to `buf`.
-///
-/// [`validate_block`] runs fully before any bytes are written, so a rejected batch
-/// leaves `buf` untouched and [`write_block_into`] cannot fail on a structural
-/// problem it already checked.
-fn encode_block_into(
-    buf: &mut Vec<u8>,
-    batch: &ColBatch,
-    options: &EncodeOptions,
-    types_in_binary_format: bool,
-) -> Result<(), EncodeError> {
-    ensure_supported_protocol_revision(options.protocol_revision)?;
-    validate_block(batch, options)?;
-    write_block_into(buf, batch, options, types_in_binary_format)
+    let headers_ref = shared_headers.as_deref();
+    let mut total_exact_len = 0usize;
+    for (chunk, &string_varint_extra) in batch.chunks.iter().zip(&chunk_string_extras) {
+        let chunk_len = count_validated_block_len(
+            chunk,
+            options,
+            types_in_binary_format,
+            headers_ref,
+            string_varint_extra,
+        )?;
+        total_exact_len = total_exact_len.checked_add(chunk_len).ok_or_else(|| {
+            EncodeError::InconsistentBatch {
+                detail: "encoded chunked stream byte length overflows usize".into(),
+            }
+        })?;
+    }
+
+    let mut buf = Vec::new();
+    buf.reserve_exact(total_exact_len);
+    for chunk in &batch.chunks {
+        write_block_into(
+            &mut buf,
+            chunk,
+            options,
+            types_in_binary_format,
+            headers_ref,
+        )?;
+    }
+    debug_assert_eq!(buf.len(), total_exact_len);
+    Ok(buf)
 }
 
 /// Write one framed Native block for `batch` to `buf`.
@@ -253,25 +569,30 @@ fn encode_block_into(
 /// only for the defensive fall-through in [`encode_column_body`], which cannot fire
 /// after validation, so this keeps the encoder panic-free without a partial-stream
 /// window in practice.
-fn write_block_into(
-    buf: &mut Vec<u8>,
+fn write_block_into<S: EncodeSink>(
+    buf: &mut S,
     batch: &ColBatch,
     options: &EncodeOptions,
     types_in_binary_format: bool,
+    rendered_headers: Option<&[Cow<'static, str>]>,
 ) -> Result<(), EncodeError> {
     // BlockInfo preamble, only at revision > 0 (server `NativeWriter::write` gates
     // `block.info.write` on `client_revision > 0`).
     if options.protocol_revision > 0 {
         write_block_info(buf, options.protocol_revision);
     }
-    write_varint(buf, batch.schema.num_fields() as u64);
-    write_varint(buf, batch.num_rows as u64);
+    buf.write_varint(batch.schema.num_fields() as u64);
+    buf.write_varint(batch.num_rows as u64);
 
-    for (field, column) in batch.schema.fields.iter().zip(&batch.columns) {
+    for (col_idx, (field, column)) in batch.schema.fields.iter().zip(&batch.columns).enumerate() {
         write_string(buf, field.name.as_bytes());
         // `validate_block` checked that the displayed name round-trips in wire order.
         if types_in_binary_format {
             write_binary_type(buf, &field.ch_type);
+        } else if let Some(leaf) = field.ch_type.canonical_leaf_type_name() {
+            write_string(buf, leaf.as_bytes());
+        } else if let Some(rendered) = rendered_headers.and_then(|headers| headers.get(col_idx)) {
+            write_string(buf, rendered.as_bytes());
         } else {
             write_string(buf, field.ch_type.to_string().as_bytes());
         }
@@ -279,7 +600,7 @@ fn write_block_into(
         // written for every column even at zero rows, present only at
         // revision >= 54454 (server gates it the same way on read).
         if options.protocol_revision >= DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
-            buf.push(0x00);
+            buf.push_byte(0x00);
         }
         // A zero-row block carries only the column headers: `NativeWriter::write`
         // gates `writeData` (the state prefix included, so not even a
@@ -297,23 +618,23 @@ fn write_block_into(
 /// data block: field 1 `is_overflows` = false, field 2 `bucket_num` = -1, an
 /// empty `out_of_order_buckets` vector at revision >= 54480 (field 3), then the
 /// field-0 terminator.
-fn write_block_info(buf: &mut Vec<u8>, revision: u64) {
-    write_varint(buf, 1); // field 1: is_overflows
-    buf.push(0x00); // false
-    write_varint(buf, 2); // field 2: bucket_num
+fn write_block_info<S: EncodeSink>(buf: &mut S, revision: u64) {
+    buf.write_varint(1); // field 1: is_overflows
+    buf.push_byte(0x00); // false
+    buf.write_varint(2); // field 2: bucket_num
     buf.extend_from_slice(&(-1i32).to_le_bytes()); // -1
     if revision >= DBMS_MIN_REVISION_WITH_OUT_OF_ORDER_BUCKETS {
-        write_varint(buf, 3); // field 3: out_of_order_buckets
-        write_varint(buf, 0); // empty vector (count 0)
+        buf.write_varint(3); // field 3: out_of_order_buckets
+        buf.write_varint(0); // empty vector (count 0)
     }
-    write_varint(buf, 0); // terminator
+    buf.write_varint(0); // terminator
 }
 
 /// Write a varint length prefix followed by the raw bytes, the inverse of
 /// [`super::varint::ByteReader::read_varint_string`]. Used for the column name
 /// and type-name headers.
-fn write_string(buf: &mut Vec<u8>, bytes: &[u8]) {
-    write_varint(buf, bytes.len() as u64);
+fn write_string<S: EncodeSink>(buf: &mut S, bytes: &[u8]) {
+    buf.write_varint(bytes.len() as u64);
     buf.extend_from_slice(bytes);
 }
 
@@ -327,23 +648,27 @@ fn write_string(buf: &mut Vec<u8>, bytes: &[u8]) {
 macro_rules! encode_primitive {
     ($buf:expr, $values:expr, $ty:ty) => {{
         let values: &[$ty] = $values;
-        #[cfg(target_endian = "little")]
-        {
-            // Safety: `values` is a live `&[$ty]`, so its element storage is
-            // `size_of_val(values)` bytes of initialized memory, valid to read for
-            // the borrow. Reinterpreting the element pointer as `*const u8` is
-            // always aligned (`u8` has alignment 1) and stays in bounds because the
-            // byte length is exactly the slice's element storage. It is read-only,
-            // so the borrow of `values` is not aliased mutably.
-            let byte_len = std::mem::size_of_val(values);
-            let bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, byte_len) };
-            $buf.extend_from_slice(bytes);
-        }
-        #[cfg(target_endian = "big")]
-        {
-            for v in values {
-                $buf.extend_from_slice(&v.to_le_bytes());
+        if S::COUNT_ONLY {
+            $buf.count_elements(values.len(), std::mem::size_of::<$ty>());
+        } else {
+            #[cfg(target_endian = "little")]
+            {
+                // Safety: `values` is a live `&[$ty]`, so its element storage is
+                // `size_of_val(values)` bytes of initialized memory, valid to read for
+                // the borrow. Reinterpreting the element pointer as `*const u8` is
+                // always aligned (`u8` has alignment 1) and stays in bounds because the
+                // byte length is exactly the slice's element storage. It is read-only,
+                // so the borrow of `values` is not aliased mutably.
+                let byte_len = std::mem::size_of_val(values);
+                let bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, byte_len) };
+                $buf.extend_from_slice(bytes);
+            }
+            #[cfg(target_endian = "big")]
+            {
+                for v in values {
+                    $buf.extend_from_slice(&v.to_le_bytes());
+                }
             }
         }
     }};
@@ -353,8 +678,8 @@ macro_rules! encode_primitive {
 /// then the value payload, the inverse of [`super::decode::decode_column`].
 /// Called only for blocks with rows (see [`write_block_into`]), matching the
 /// server's `rows > 0` gate around `writeData`.
-fn encode_column_data(
-    buf: &mut Vec<u8>,
+fn encode_column_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     column: &Column,
     options: &EncodeOptions,
@@ -378,8 +703,8 @@ fn encode_column_data(
 /// `SerializationLowCardinality::serializeBinaryBulkStatePrefix` writes that one
 /// UInt64 LE key version (`SharedDictionariesWithAdditionalKeys` = 1); every
 /// other supported type writes a zero-byte prefix.
-fn write_state_prefix(
-    buf: &mut Vec<u8>,
+fn write_state_prefix<S: EncodeSink>(
+    buf: &mut S,
     ch_type: &ChType,
     column: &Column,
     options: &EncodeOptions,
@@ -483,8 +808,8 @@ fn write_state_prefix(
 /// child prefixes in rendered-name order. The child
 /// bodies remain bulk columns, so only the small type table is visited here and
 /// no per-row work is introduced.
-fn write_dynamic_state_prefix(
-    buf: &mut Vec<u8>,
+fn write_dynamic_state_prefix<S: EncodeSink>(
+    buf: &mut S,
     col: &DynamicColumn,
     options: &EncodeOptions,
     types_in_binary_format: bool,
@@ -492,7 +817,7 @@ fn write_dynamic_state_prefix(
     match dynamic_wire_shape(col, options) {
         DynamicWireShape::Flattened => {
             buf.extend_from_slice(&3u64.to_le_bytes());
-            write_varint(buf, col.children.len() as u64);
+            buf.write_varint(col.children.len() as u64);
             for child in &col.children {
                 if let DynamicChild::Typed { ch_type, .. } = child {
                     write_dynamic_type_entry(buf, ch_type, types_in_binary_format);
@@ -523,9 +848,9 @@ fn write_dynamic_state_prefix(
             if structure == 1 {
                 // V1's first count is a legacy ignored slot. The current server
                 // writes the direct-type count into both positions.
-                write_varint(buf, direct_count as u64);
+                buf.write_varint(direct_count as u64);
             }
-            write_varint(buf, direct_count as u64);
+            buf.write_varint(direct_count as u64);
             for slot in &order {
                 if let Some(DynamicChild::Typed { ch_type, .. }) =
                     slot.map(|index| &col.children[index])
@@ -570,8 +895,8 @@ fn json_uses_flattened(structured: &StructuredJson, options: &EncodeOptions) -> 
 /// and one full Dynamic prefix per dynamic path. V1 also repeats the dynamic-path
 /// count in the leading legacy slot. The shared-data child contributes no prefix
 /// bytes.
-fn write_json_state_prefix(
-    buf: &mut Vec<u8>,
+fn write_json_state_prefix<S: EncodeSink>(
+    buf: &mut S,
     typed_paths: &[(String, ChType)],
     col: &JsonColumn,
     options: &EncodeOptions,
@@ -588,7 +913,7 @@ fn write_json_state_prefix(
 
     if json_uses_flattened(structured, options) {
         buf.extend_from_slice(&3u64.to_le_bytes());
-        write_varint(buf, structured.dynamic.len() as u64);
+        buf.write_varint(structured.dynamic.len() as u64);
         for (path, _) in &structured.dynamic {
             write_string(buf, path.as_bytes());
         }
@@ -605,9 +930,9 @@ fn write_json_state_prefix(
         if version == 0 {
             // V1's leading VarUInt is a legacy slot the reader ignores; the
             // server writes the dynamic-path count into it.
-            write_varint(buf, dynamic_count);
+            buf.write_varint(dynamic_count);
         }
-        write_varint(buf, dynamic_count);
+        buf.write_varint(dynamic_count);
         for (path, _) in &structured.dynamic {
             write_string(buf, path.as_bytes());
         }
@@ -673,9 +998,15 @@ fn dynamic_wire_order(col: &DynamicColumn) -> Vec<Option<usize>> {
     order.into_iter().map(|(_, slot)| slot).collect()
 }
 
-fn write_dynamic_type_entry(buf: &mut Vec<u8>, ch_type: &ChType, types_in_binary_format: bool) {
+fn write_dynamic_type_entry<S: EncodeSink>(
+    buf: &mut S,
+    ch_type: &ChType,
+    types_in_binary_format: bool,
+) {
     if types_in_binary_format {
         write_binary_type(buf, ch_type);
+    } else if let Some(leaf) = ch_type.canonical_leaf_type_name() {
+        write_string(buf, leaf.as_bytes());
     } else {
         write_string(buf, ch_type.to_string().as_bytes());
     }
@@ -687,8 +1018,8 @@ fn write_dynamic_type_entry(buf: &mut Vec<u8>, ch_type: &ChType, types_in_binary
 /// No currently supported type writes suffix bytes, but keeping this
 /// traversal symmetric with decode and the server preserves the correct
 /// insertion point for a future suffix-bearing type.
-fn write_state_suffix(
-    buf: &mut Vec<u8>,
+fn write_state_suffix<S: EncodeSink>(
+    buf: &mut S,
     ch_type: &ChType,
     column: &Column,
 ) -> Result<(), EncodeError> {
@@ -768,7 +1099,10 @@ fn write_state_suffix(
 /// Write one Dynamic column's bulk-state suffix (a no-op today), walking its
 /// typed children in the wire order the prefix and body use. Shared with the
 /// JSON suffix traversal, whose dynamic paths are each a full Dynamic.
-fn write_dynamic_state_suffix(buf: &mut Vec<u8>, col: &DynamicColumn) -> Result<(), EncodeError> {
+fn write_dynamic_state_suffix<S: EncodeSink>(
+    buf: &mut S,
+    col: &DynamicColumn,
+) -> Result<(), EncodeError> {
     for slot in dynamic_wire_order(col) {
         if let Some(DynamicChild::Typed { ch_type, values }) =
             slot.map(|index| &col.children[index])
@@ -789,8 +1123,8 @@ fn write_dynamic_state_suffix(buf: &mut Vec<u8>, col: &DynamicColumn) -> Result<
 /// first, then the inner type's body from the same physical column buffer,
 /// which carries the inner variant plus the validity bitmap. A plain type goes
 /// straight to its body.
-fn encode_column_values(
-    buf: &mut Vec<u8>,
+fn encode_column_values<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     ch_type: &ChType,
     column: &Column,
@@ -882,8 +1216,8 @@ fn encode_column_values(
 /// offsets are routing-only and validation has already proved they are
 /// occurrence ordinals, so encoding touches only `type_ids` once and performs
 /// one bulk write per child.
-fn encode_dynamic_data(
-    buf: &mut Vec<u8>,
+fn encode_dynamic_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     col: &DynamicColumn,
     options: &EncodeOptions,
@@ -891,24 +1225,28 @@ fn encode_dynamic_data(
     match dynamic_wire_shape(col, options) {
         DynamicWireShape::V1V2 => {
             let order = dynamic_wire_order(col);
-            // Map memory child indexes to wire discriminators.
-            let mut discriminator_of = vec![u8::MAX; col.children.len()];
-            for (discriminator, slot) in order.iter().enumerate() {
-                if let Some(index) = slot {
-                    discriminator_of[*index] = u8::try_from(discriminator)
-                        .map_err(|_| column_error(field, &field.ch_type))?;
+            if S::COUNT_ONLY {
+                buf.add_bytes(col.type_ids.len());
+            } else {
+                // Map memory child indexes to wire discriminators.
+                let mut discriminator_of = vec![u8::MAX; col.children.len()];
+                for (discriminator, slot) in order.iter().enumerate() {
+                    if let Some(index) = slot {
+                        discriminator_of[*index] = u8::try_from(discriminator)
+                            .map_err(|_| column_error(field, &field.ch_type))?;
+                    }
                 }
-            }
-            buf.reserve(col.type_ids.len());
-            for &type_id in &col.type_ids {
-                if type_id == u32::MAX {
-                    buf.push(u8::MAX);
-                } else {
-                    let discriminator = discriminator_of
-                        .get(type_id as usize)
-                        .copied()
-                        .ok_or_else(|| column_error(field, &field.ch_type))?;
-                    buf.push(discriminator);
+                buf.reserve(col.type_ids.len());
+                for &type_id in &col.type_ids {
+                    if type_id == u32::MAX {
+                        buf.push_byte(u8::MAX);
+                    } else {
+                        let discriminator = discriminator_of
+                            .get(type_id as usize)
+                            .copied()
+                            .ok_or_else(|| column_error(field, &field.ch_type))?;
+                        buf.push_byte(discriminator);
+                    }
                 }
             }
             for slot in &order {
@@ -924,21 +1262,25 @@ fn encode_dynamic_data(
             }
         }
         DynamicWireShape::Flattened => {
-            let null_index = col.children.len() as u64;
             let width = dynamic_flat_index_width(col.children.len());
-            buf.reserve(col.type_ids.len().saturating_mul(width));
-            for &type_id in &col.type_ids {
-                let index = if type_id == u32::MAX {
-                    null_index
-                } else {
-                    u64::from(type_id)
-                };
-                match width {
-                    1 => buf.push(index as u8),
-                    2 => buf.extend_from_slice(&(index as u16).to_le_bytes()),
-                    4 => buf.extend_from_slice(&(index as u32).to_le_bytes()),
-                    8 => buf.extend_from_slice(&index.to_le_bytes()),
-                    _ => unreachable!("Dynamic index width is selected from 1/2/4/8"),
+            if S::COUNT_ONLY {
+                buf.count_elements(col.type_ids.len(), width);
+            } else {
+                let null_index = col.children.len() as u64;
+                buf.reserve(col.type_ids.len().saturating_mul(width));
+                for &type_id in &col.type_ids {
+                    let index = if type_id == u32::MAX {
+                        null_index
+                    } else {
+                        u64::from(type_id)
+                    };
+                    match width {
+                        1 => buf.push_byte(index as u8),
+                        2 => buf.extend_from_slice(&(index as u16).to_le_bytes()),
+                        4 => buf.extend_from_slice(&(index as u32).to_le_bytes()),
+                        8 => buf.extend_from_slice(&index.to_le_bytes()),
+                        _ => unreachable!("Dynamic index width is selected from 1/2/4/8"),
+                    }
                 }
             }
             for child in &col.children {
@@ -965,8 +1307,8 @@ fn encode_dynamic_data(
 /// flattened String columns. The child bodies go through the shared
 /// [`encode_column_values`]/[`encode_dynamic_data`] paths with no prefix
 /// re-emission, so nested prefixes are hoisted to the front of the column.
-fn encode_json_data(
-    buf: &mut Vec<u8>,
+fn encode_json_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     typed_paths: &[(String, ChType)],
     col: &JsonColumn,
@@ -1026,8 +1368,8 @@ fn dynamic_flat_index_width(num_children: usize) -> usize {
 /// canonical layout derived from these discriminators and that each child length
 /// matches its discriminator count, so this then performs one bulk child write
 /// per alternative in header order, with no allocation.
-fn encode_variant_data(
-    buf: &mut Vec<u8>,
+fn encode_variant_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     alternatives: &[ChType],
     col: &VariantColumn,
@@ -1058,8 +1400,8 @@ fn encode_variant_data(
 ///
 /// `map_type` is the full declared `Map` type, used only for the defensive
 /// wrong-buffer error (validation already proved the entries shape).
-fn encode_map_data(
-    buf: &mut Vec<u8>,
+fn encode_map_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     map_type: &ChType,
     key: &ChType,
@@ -1101,15 +1443,15 @@ fn encode_map_data(
 /// per row and nothing else (confirmed at v26.6.1.1193-stable; the reader side
 /// ignores the byte values via `tryIgnore`); a zero-length run (`col.len == 0`,
 /// reachable nested inside an all-empty `Array` run) writes nothing.
-fn encode_tuple_data(
-    buf: &mut Vec<u8>,
+fn encode_tuple_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     elements: &[(Option<String>, ChType)],
     col: &TupleColumn,
     options: &EncodeOptions,
 ) -> Result<(), EncodeError> {
     if elements.is_empty() {
-        buf.resize(buf.len() + col.len, b'0');
+        buf.put_repeated(col.len, b'0');
         return Ok(());
     }
     for ((_, element_type), element_col) in elements.iter().zip(&col.fields) {
@@ -1130,8 +1472,8 @@ fn encode_tuple_data(
 /// `rows > 0` gate, and a zero-length nested run is skipped by
 /// [`encode_column_values`], matching the server's `limit == 0` early return,
 /// so this always writes at least one index.
-fn encode_low_cardinality_data(
-    buf: &mut Vec<u8>,
+fn encode_low_cardinality_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     inner: &ChType,
     col: &DictionaryColumn,
@@ -1151,11 +1493,16 @@ fn encode_low_cardinality_data(
     encode_column_body(buf, field, dict_value_type, col.values.as_ref())?;
     buf.extend_from_slice(&(col.indices.len() as u64).to_le_bytes());
 
+    if S::COUNT_ONLY {
+        buf.count_elements(col.indices.len(), index_width);
+        return Ok(());
+    }
+
     match index_width {
         1 => {
             buf.reserve(col.indices.len());
             for &idx in &col.indices {
-                buf.push(idx as u8);
+                buf.push_byte(idx as u8);
             }
         }
         2 => {
@@ -1228,8 +1575,8 @@ fn low_cardinality_index_width(num_keys: usize) -> (usize, u64) {
 /// `to_le_bytes` on big-endian hosts), with no per-row allocation. The element
 /// body then goes through the shared [`encode_column_values`] path, so a
 /// `Nullable`, `LowCardinality`, or nested `Array` element all compose.
-fn encode_array_data(
-    buf: &mut Vec<u8>,
+fn encode_array_data<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     inner: &ChType,
     col: &ArrayColumn,
@@ -1259,25 +1606,29 @@ fn encode_array_data(
 /// time (the same shape as [`encode_bool_data`] and the inverse of
 /// [`crate::bitmap::Bitmap::from_ch_null_map`]), so the per-row `index / 8` and
 /// `index % 8` recompute is amortized to one shift per bit.
-fn encode_null_map(buf: &mut Vec<u8>, column: &Column) {
+fn encode_null_map<S: EncodeSink>(buf: &mut S, column: &Column) {
     let num_rows = column.len();
+    if S::COUNT_ONLY {
+        buf.add_bytes(num_rows);
+        return;
+    }
     buf.reserve(num_rows);
     match column.validity() {
-        None => buf.resize(buf.len() + num_rows, 0x00),
+        None => buf.put_repeated(num_rows, 0x00),
         Some(validity) => {
             let bytes = validity.as_bytes();
             let full_bytes = num_rows / 8;
             for &byte in &bytes[..full_bytes] {
                 for bit in 0..8 {
                     // Arrow bit 1 = valid; the null map is 0x01 = NULL, so flip.
-                    buf.push(((byte >> bit) & 1) ^ 1);
+                    buf.push_byte(((byte >> bit) & 1) ^ 1);
                 }
             }
             let trailing = num_rows % 8;
             if trailing > 0 {
                 let byte = bytes[full_bytes];
                 for bit in 0..trailing {
-                    buf.push(((byte >> bit) & 1) ^ 1);
+                    buf.push_byte(((byte >> bit) & 1) ^ 1);
                 }
             }
         }
@@ -1294,8 +1645,8 @@ fn encode_null_map(buf: &mut Vec<u8>, column: &Column) {
 /// `Int64` paired with a `Column::Int32`) is an [`EncodeError::InconsistentBatch`],
 /// not a wrong-width column on the wire. Any not-yet-supported type falls through
 /// to [`EncodeError::UnsupportedType`].
-fn encode_column_body(
-    buf: &mut Vec<u8>,
+fn encode_column_body<S: EncodeSink>(
+    buf: &mut S,
     field: &Field,
     ch_type: &ChType,
     column: &Column,
@@ -1307,7 +1658,7 @@ fn encode_column_body(
         // ASCII '0' placeholder byte per row. The decoder accepts arbitrary
         // placeholder values, but encode uses the server's canonical byte.
         (ChType::Nothing, Column::Nothing(c)) => {
-            buf.resize(buf.len() + c.len, b'0');
+            buf.put_repeated(c.len, b'0');
         }
         (ChType::Bool, Column::Bool(c)) => encode_bool_data(buf, c),
         (ChType::Int8, Column::Int8(c)) => encode_primitive!(buf, &c.values, i8),
@@ -1416,19 +1767,23 @@ fn encode_column_body(
 /// the per-row `index / 8` and `index % 8` recompute is amortized to one shift per
 /// bit. [`validate_column`] checks `col.bitmap.len() >= col.len.div_ceil(8)` before
 /// any bytes are written, so every index read here is in range.
-fn encode_bool_data(buf: &mut Vec<u8>, col: &BoolColumn) {
+fn encode_bool_data<S: EncodeSink>(buf: &mut S, col: &BoolColumn) {
+    if S::COUNT_ONLY {
+        buf.add_bytes(col.len);
+        return;
+    }
     buf.reserve(col.len);
     let full_bytes = col.len / 8;
     for &byte in &col.bitmap[..full_bytes] {
         for bit in 0..8 {
-            buf.push((byte >> bit) & 1);
+            buf.push_byte((byte >> bit) & 1);
         }
     }
     let trailing = col.len % 8;
     if trailing > 0 {
         let byte = col.bitmap[full_bytes];
         for bit in 0..trailing {
-            buf.push((byte >> bit) & 1);
+            buf.push_byte((byte >> bit) & 1);
         }
     }
 }
@@ -1440,17 +1795,26 @@ fn encode_bool_data(buf: &mut Vec<u8>, col: &BoolColumn) {
 /// sub-slice of `data` per row, so there is no per-row allocation and the value
 /// bytes are copied exactly once. A zero-row column has `offsets == [0]`, so
 /// `windows(2)` yields nothing and no body is written.
-fn encode_string_data(buf: &mut Vec<u8>, col: &Utf8Column) {
+fn encode_string_data<S: EncodeSink>(buf: &mut S, col: &Utf8Column) {
+    if S::COUNT_ONLY {
+        // Base 1-byte varint per value plus raw value bytes; any extra varint
+        // bytes for values of length >= 128 were accumulated once during
+        // `validate_utf8_column` and added up front in `count_validated_block_len`.
+        buf.add_bytes(col.data.len());
+        buf.add_bytes(col.len());
+        return;
+    }
+
     // One varint length prefix (>= 1 byte) per value plus the value bytes, so this
-    // is a tight lower bound on the body size and avoids reallocating for the
-    // common short-string case.
-    buf.reserve(col.data.len() + col.offsets.len());
+    // is a tight lower bound on the body size and never over-reserves past an
+    // exact-sized block buffer.
+    buf.reserve(col.data.len() + col.len());
     // `validate_column` validated these offsets via `validate_utf8_column`: they
     // start at 0, are monotonic non-decreasing, and end at `data.len()`, so every
     // sub-slice is in range and the `as usize` casts cannot wrap.
     for pair in col.offsets.windows(2) {
         let value = &col.data[pair[0] as usize..pair[1] as usize];
-        write_varint(buf, value.len() as u64);
+        buf.write_varint(value.len() as u64);
         buf.extend_from_slice(value);
     }
 }
@@ -1466,12 +1830,12 @@ fn encode_string_data(buf: &mut Vec<u8>, col: &Utf8Column) {
 /// [`validate_column`] already confirmed the stored width matches the declared
 /// or implied width and `col.data.len() == width * num_rows`, so the buffer is
 /// exactly the wire body and this is a single verbatim copy.
-fn encode_fixed_binary_data(buf: &mut Vec<u8>, col: &FixedBinaryColumn) {
+fn encode_fixed_binary_data<S: EncodeSink>(buf: &mut S, col: &FixedBinaryColumn) {
     buf.extend_from_slice(&col.data);
 }
 
 /// Encode exact BFloat16 words from a structurally width-2 row buffer.
-fn encode_bfloat16_data(buf: &mut Vec<u8>, col: &crate::column::PrimitiveColumn<[u8; 2]>) {
+fn encode_bfloat16_data<S: EncodeSink>(buf: &mut S, col: &crate::column::PrimitiveColumn<[u8; 2]>) {
     buf.extend_from_slice(col.values.as_flattened());
 }
 
@@ -1486,22 +1850,25 @@ fn encode_bfloat16_data(buf: &mut Vec<u8>, col: &crate::column::PrimitiveColumn<
 /// resized once and filled directly, with no per-row allocation or staging
 /// buffer. Unused padding bits remain zero, matching the server's canonical
 /// transposition.
-fn encode_qbit_words<T, W, F>(
-    buf: &mut Vec<u8>,
+fn encode_qbit_words<S, T, W, F>(
+    buf: &mut S,
     values: &[T],
     num_rows: usize,
     dimension: usize,
     to_word: F,
 ) where
+    S: EncodeSink,
     W: QBitWord,
     F: Fn(&T) -> W,
 {
     let bit_width = W::BYTES * 8;
     let bytes_per_plane_row = dimension / 8 + usize::from(dimension % 8 != 0);
     let plane_stride = num_rows * bytes_per_plane_row;
-    let start = buf.len();
-    buf.resize(start + plane_stride * bit_width, 0);
-    let out = &mut buf[start..];
+    if S::COUNT_ONLY {
+        buf.count_elements(plane_stride, bit_width);
+        return;
+    }
+    let out = buf.allocate_zeroed(plane_stride * bit_width);
 
     for row in 0..num_rows {
         let values_row = row * dimension;
@@ -1531,7 +1898,7 @@ fn encode_qbit_words<T, W, F>(
     }
 }
 
-fn encode_qbit_data(buf: &mut Vec<u8>, col: &QBitColumn, element_type: QBitElementType) {
+fn encode_qbit_data<S: EncodeSink>(buf: &mut S, col: &QBitColumn, element_type: QBitElementType) {
     let num_rows = col.len();
     match (element_type, col.values.as_ref()) {
         (QBitElementType::BFloat16, Column::BFloat16(values)) => {
@@ -1561,7 +1928,7 @@ fn encode_qbit_data(buf: &mut Vec<u8>, col: &QBitColumn, element_type: QBitEleme
 /// precision/scale in-band. `DecimalColumn::data` is already wire-order bytes, so
 /// this is one copy. Negative values are inferred to be little-endian
 /// two's-complement from signed backing types and raw integer storage.
-fn encode_decimal_data(buf: &mut Vec<u8>, col: &DecimalColumn) {
+fn encode_decimal_data<S: EncodeSink>(buf: &mut S, col: &DecimalColumn) {
     buf.extend_from_slice(&col.data);
 }
 

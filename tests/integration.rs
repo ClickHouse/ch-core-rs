@@ -2917,3 +2917,187 @@ fn server_zero_width_shared_cells_decode_and_reencode() {
         assert_eq!(&again, cell);
     }
 }
+
+#[test]
+fn decode_next_block_into_and_encoded_block_len_match_all_fixtures() {
+    use ch_core_rs::batch::ColBatch;
+    use ch_core_rs::native::decode::decode_next_block_into;
+    use ch_core_rs::native::encode::{
+        encode_block, encode_block_binary_types, encode_block_binary_types_into, encode_block_into,
+        encoded_block_len, encoded_block_len_binary_types, prepare_encode_block,
+        prepare_encode_block_binary_types, EncodeOptions,
+    };
+    use ch_core_rs::native::varint::ByteReader;
+
+    let fixtures: &[(&str, &[u8], u64)] = &[
+        (
+            "all_types_rev0",
+            include_bytes!("fixtures/all_types_rev0.native"),
+            0,
+        ),
+        (
+            "all_types_rev54460",
+            include_bytes!("fixtures/all_types_rev54460.native"),
+            54460,
+        ),
+        (
+            "all_types_rev54485",
+            include_bytes!("fixtures/all_types_rev54485.native"),
+            DBMS_TCP_PROTOCOL_VERSION,
+        ),
+        (
+            "multi_block_rev0",
+            include_bytes!("fixtures/multi_block_rev0.native"),
+            0,
+        ),
+        (
+            "json_string_rev0",
+            include_bytes!("fixtures/json_string_rev0.native"),
+            0,
+        ),
+        (
+            "json_flattened_rev0",
+            include_bytes!("fixtures/json_flattened_rev0.native"),
+            0,
+        ),
+        (
+            "json_multipart_rev0",
+            include_bytes!("fixtures/json_multipart_rev0.native"),
+            0,
+        ),
+        (
+            "json_multipart_rev54460",
+            include_bytes!("fixtures/json_multipart_rev54460.native"),
+            54460,
+        ),
+        (
+            "json_multipart_rev54485",
+            include_bytes!("fixtures/json_multipart_rev54485.native"),
+            DBMS_TCP_PROTOCOL_VERSION,
+        ),
+        (
+            "json_mixed_rows_rev0",
+            include_bytes!("fixtures/json_mixed_rows_rev0.native"),
+            0,
+        ),
+        (
+            "json_shared_rev0",
+            include_bytes!("fixtures/json_shared_rev0.native"),
+            0,
+        ),
+        (
+            "json_shared_rev54460",
+            include_bytes!("fixtures/json_shared_rev54460.native"),
+            54460,
+        ),
+        (
+            "json_shared_rev54485",
+            include_bytes!("fixtures/json_shared_rev54485.native"),
+            DBMS_TCP_PROTOCOL_VERSION,
+        ),
+    ];
+
+    // Reuse one `ColBatch` across every block of every fixture, including
+    // cross-fixture schema transitions and zero-row trailing blocks!
+    let mut reused = ColBatch::default();
+
+    for &(name, bytes, revision) in fixtures {
+        let mut dec_opts = DecodeOptions::default();
+        dec_opts.protocol_revision = revision;
+
+        let expected = decode_all_bytes(bytes, &dec_opts)
+            .unwrap_or_else(|e| panic!("{name}: decode_all_bytes failed: {e}"));
+
+        let mut reader = ByteReader::new(bytes);
+        let mut non_empty = Vec::new();
+        while decode_next_block_into(&mut reader, &dec_opts, &mut reused)
+            .unwrap_or_else(|e| panic!("{name}: decode_next_block_into failed: {e}"))
+        {
+            for flattened in [false, true] {
+                let mut enc_opts = EncodeOptions::default();
+                enc_opts.protocol_revision = revision;
+                enc_opts.flattened_dynamic = flattened;
+
+                match (
+                    prepare_encode_block(&reused, &enc_opts),
+                    encode_block(&reused, &enc_opts),
+                ) {
+                    (Ok(prepared), Ok(encoded)) => {
+                        let exact_len = prepared.encoded_len();
+                        assert_eq!(
+                            encoded_block_len(&reused, &enc_opts).unwrap(),
+                            exact_len,
+                            "{name}"
+                        );
+                        assert_eq!(exact_len, encoded.len(), "{name}");
+                        assert_eq!(encoded.capacity(), exact_len, "{name}");
+
+                        let mut into_buf = Vec::new();
+                        into_buf.try_reserve_exact(exact_len).unwrap();
+                        let ptr = into_buf.as_ptr();
+                        prepared.encode_into(&mut into_buf).unwrap();
+                        assert_eq!(into_buf, encoded, "{name}");
+                        if exact_len > 0 {
+                            assert_eq!(into_buf.as_ptr(), ptr, "{name}");
+                        }
+
+                        let mut direct_buf = Vec::new();
+                        encode_block_into(&reused, &enc_opts, &mut direct_buf).unwrap();
+                        assert_eq!(direct_buf, encoded, "{name}");
+                    }
+                    (Err(len_err), Err(enc_err)) => {
+                        assert_eq!(len_err, enc_err, "{name}");
+                    }
+                    (len_res, enc_res) => {
+                        panic!("{name}: mismatch {len_res:?} vs {enc_res:?}");
+                    }
+                }
+
+                match (
+                    prepare_encode_block_binary_types(&reused, &enc_opts),
+                    encode_block_binary_types(&reused, &enc_opts),
+                ) {
+                    (Ok(prepared_bin), Ok(encoded_bin)) => {
+                        let exact_bin_len = prepared_bin.encoded_len();
+                        assert_eq!(
+                            encoded_block_len_binary_types(&reused, &enc_opts).unwrap(),
+                            exact_bin_len,
+                            "{name}"
+                        );
+                        assert_eq!(exact_bin_len, encoded_bin.len(), "{name}");
+                        assert_eq!(encoded_bin.capacity(), exact_bin_len, "{name}");
+
+                        let mut into_bin_buf = Vec::new();
+                        into_bin_buf.try_reserve_exact(exact_bin_len).unwrap();
+                        let bin_ptr = into_bin_buf.as_ptr();
+                        prepared_bin.encode_into(&mut into_bin_buf).unwrap();
+                        assert_eq!(into_bin_buf, encoded_bin, "{name}");
+                        if exact_bin_len > 0 {
+                            assert_eq!(into_bin_buf.as_ptr(), bin_ptr, "{name}");
+                        }
+
+                        let mut direct_bin_buf = Vec::new();
+                        encode_block_binary_types_into(&reused, &enc_opts, &mut direct_bin_buf)
+                            .unwrap();
+                        assert_eq!(direct_bin_buf, encoded_bin, "{name}");
+                    }
+                    (Err(len_err), Err(enc_err)) => {
+                        assert_eq!(len_err, enc_err, "{name}");
+                    }
+                    (len_res, enc_res) => {
+                        panic!("{name}: binary mismatch {len_res:?} vs {enc_res:?}");
+                    }
+                }
+            }
+
+            if reused.num_rows > 0 {
+                non_empty.push(reused.clone());
+            }
+        }
+        assert_eq!(reader.remaining(), 0, "{name}");
+        assert_eq!(non_empty.len(), expected.chunks.len(), "{name}");
+        for (got, want) in non_empty.iter().zip(&expected.chunks) {
+            assert_eq!(got, want.as_ref(), "{name}");
+        }
+    }
+}

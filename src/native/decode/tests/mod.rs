@@ -18,6 +18,7 @@ mod nothing;
 mod numeric;
 mod parser;
 mod qbit;
+mod reuse;
 mod saf_geo;
 mod special;
 mod string;
