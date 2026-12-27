@@ -594,8 +594,10 @@ block over the cap returns `InvalidInsertBlock(InsertBlockError::TooLarge)`
 and leaves state and output unchanged. HTTP has no per-block
 cap, so a low value can reject results HTTP returns: `SELECT
 randomString(1100) FROM numbers(100000)` produces blocks of about 72 MB. Block
-memory in the uncompressed path grows only with bytes actually received, never
-from a declared length, and the block buffer's capacity never exceeds the cap.
+memory in the uncompressed path never allocates from a wire-declared count. A
+fragmented Data block reserves at most the previous completed Data block's
+length in the same query, clamped to `max_block_bytes`, and shrinks on
+completion when much smaller. The block buffer's capacity never exceeds the cap.
 For compressed Data, Totals, and Extremes, a complete frame already in the
 input slice is decompressed directly without copying into frame scratch; only
 frames split across transport reads are buffered one at a time. Core rejects a

@@ -4972,6 +4972,70 @@ fn swap_output_reuses_capacity_clears_stale_bytes_and_drops_oversized_or_termina
 }
 
 #[test]
+fn swap_output_empty_retained_buffer_respects_lowered_max_block_bytes() {
+    // Empty donated `output` above the lowered cap is dropped.
+    let mut engine = ready_engine();
+    let mut donated = Vec::with_capacity(64 * 1024);
+    engine.swap_output(&mut donated);
+    assert!(engine.output.is_empty());
+    assert!(engine.output.capacity() >= 64 * 1024);
+
+    engine = engine.with_max_block_bytes(48 * 1024);
+    assert_eq!(engine.output.capacity(), 0);
+
+    // Empty donated `output` within the lowered cap is kept.
+    let mut fits = Vec::with_capacity(16 * 1024);
+    let fits_ptr = fits.as_ptr();
+    engine.swap_output(&mut fits);
+    engine = engine.with_max_block_bytes(32 * 1024);
+    assert_eq!(engine.output.as_ptr(), fits_ptr);
+
+    // Non-empty `output` preserves queued bytes even when capacity > block_cap.
+    let mut with_queued = ready_engine();
+    let mut big_donated = Vec::with_capacity(64 * 1024);
+    with_queued.swap_output(&mut big_donated);
+    with_queued.ping().unwrap();
+    assert_eq!(with_queued.output, [CLIENT_PACKET_PING as u8]);
+    with_queued = with_queued.with_max_block_bytes(MIN_MAX_BLOCK_BYTES);
+    assert_eq!(with_queued.take_output(), [CLIENT_PACKET_PING as u8]);
+}
+
+#[test]
+fn swap_output_empty_retained_buffer_is_released_on_terminal_transitions() {
+    // 1. Clean `finish()` in Ready releases an empty donated `output` buffer.
+    let mut closing = ready_engine();
+    let mut donated = Vec::with_capacity(64 * 1024);
+    closing.swap_output(&mut donated);
+    assert!(closing.output.capacity() >= 64 * 1024);
+    assert_eq!(closing.finish(), Ok(()));
+    assert_eq!(closing.state(), State::Closed);
+    assert_eq!(closing.output.capacity(), 0);
+
+    // Untaken output bytes on a Ready connection remain readable after `finish()`.
+    let mut closing_with_addendum =
+        Connection::new(client_hello().with_quota_key("team_1")).unwrap();
+    let _ = closing_with_addendum.take_output();
+    closing_with_addendum
+        .feed(&server_hello(ENGINE_REVISION))
+        .unwrap();
+    let _ = events(&mut closing_with_addendum);
+    assert!(!closing_with_addendum.output.is_empty());
+    let expected_addendum = closing_with_addendum.output.clone();
+    assert_eq!(closing_with_addendum.finish(), Ok(()));
+    assert_eq!(closing_with_addendum.state(), State::Closed);
+    assert_eq!(closing_with_addendum.take_output(), expected_addendum);
+
+    // 2. Terminal ServerException releases an empty donated `output` buffer.
+    let mut failing = ready_engine();
+    let mut donated_fail = Vec::with_capacity(64 * 1024);
+    failing.swap_output(&mut donated_fail);
+    assert!(failing.output.capacity() >= 64 * 1024);
+    failing.feed(&auth_exception()).unwrap();
+    assert_eq!(failing.state(), EXCEPTION_FAILED);
+    assert_eq!(failing.output.capacity(), 0);
+}
+
+#[test]
 fn insert_block_matches_encode_block_plus_insert_data_plain_and_compressed() {
     use ch_core_rs::native::encode::encode_block;
 

@@ -522,7 +522,12 @@ fn decode_bool_data(reader: &mut ByteReader, num_rows: usize) -> io::Result<Bool
 const LARGE_STRING_DATA_BYTES: usize = 1 << 20;
 
 /// Minimum byte length of an overflowing String cell before the lookahead scan
-/// triggers, avoiding a scan on columns of short strings.
+/// triggers, avoiding a scan on columns of short strings. On a single block
+/// with a warm allocator, scanning medium strings around 100 B to 1 KiB reads
+/// length prefixes twice. We keep 64 B because one-shot multi-block reads
+/// avoid repeated buffer copies, page faults, and up to 2x retained capacity
+/// slack on 300 B to 1 KiB strings, while `decode_next_block_into` skips the
+/// scan once its buffer is warm.
 const WIDE_STRING_VALUE_BYTES: usize = 64;
 
 /// Walk `rows` varint-prefixed String values from `reader`, advancing the

@@ -1353,7 +1353,10 @@ impl Connection {
     /// effective retention cap are dropped immediately; any packet already in
     /// flight keeps its snapshotted limit.
     ///
-    /// Plain block memory is allocated from bytes actually received. For a
+    /// Plain block memory never allocates from a wire-declared row or byte
+    /// count. A fragmented Data block reserves at most the previous completed
+    /// Data block's length in the same query, clamped to this limit, and
+    /// shrinks on completion when much smaller. For a
     /// compressed block, the engine waits for the complete frame, then grows
     /// the plaintext buffer geometrically from the frame's declared plaintext
     /// size before checksum verification and decompression. That size is at
@@ -1377,6 +1380,9 @@ impl Connection {
         }
         if self.insert_buf.capacity() > block_cap {
             self.insert_buf = Vec::new();
+        }
+        if self.output.is_empty() && self.output.capacity() > block_cap {
+            self.output = Vec::new();
         }
         let frame_cap = RETAINED_FRAME_CAP.min(max_frame_len(self.max_block_bytes));
         if self.frame_buf.capacity() > frame_cap {
@@ -2203,6 +2209,9 @@ impl Connection {
         self.recycled_block = Vec::new();
         self.frame_buf = Vec::new();
         self.insert_buf = Vec::new();
+        if self.output.is_empty() {
+            self.output = Vec::new();
+        }
     }
 
     fn fail_protocol(&mut self) {
