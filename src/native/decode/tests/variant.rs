@@ -160,6 +160,60 @@ fn variant_rejects_duplicate_canonical_wire_alternatives() {
 }
 
 #[test]
+fn variant_compares_enums_by_numeric_value_at_any_depth() {
+    for (unsorted, sorted, other) in [
+        (
+            "Enum8('z' = 2, 'a' = 1)",
+            "Enum8('a' = 1, 'z' = 2)",
+            "Enum8('m' = 1, 'n' = 2)",
+        ),
+        (
+            "Enum16('z' = 300, 'a' = -500)",
+            "Enum16('a' = -500, 'z' = 300)",
+            "Enum16('m' = -500, 'n' = 300)",
+        ),
+        (
+            "Enum8('z' = 13, 'c' = -1)",
+            "Enum8('c' = -1, 'z' = 13)",
+            "Enum8('m' = -1, 'a' = 13)",
+        ),
+    ] {
+        for (prefix, suffix) in [
+            ("", ""),
+            ("Tuple(", ")"),
+            ("Array(", ")"),
+            ("Map(String, ", ")"),
+            ("Map(", ", UInt8)"),
+            ("SimpleAggregateFunction(max, ", ")"),
+            ("AggregateFunction(sum, Nullable(", "))"),
+            ("Nested(x ", ")"),
+            ("JSON(x ", ")"),
+            ("Array(Variant(", ", UInt64))"),
+        ] {
+            let wrap = |ty| format!("{prefix}{ty}{suffix}");
+            let (first, second, sorted) = (wrap(unsorted), wrap(other), wrap(sorted));
+            let declaration = format!("Variant({second}, {first})");
+            let parsed = parse_ch_type(&declaration).unwrap();
+            assert_eq!(parsed.to_string(), format!("Variant({first}, {second})"));
+            assert_eq!(
+                parse_wire_type(&declaration).unwrap().to_string(),
+                declaration
+            );
+
+            for (left, right) in [(&first, &sorted), (&sorted, &first)] {
+                let duplicate = format!("Variant({left}, {right}, UInt64)");
+                // Like the server's map, the last spelling supplies the stored type.
+                assert_eq!(
+                    parse_ch_type(&duplicate).unwrap().to_string(),
+                    format!("Variant({right}, UInt64)")
+                );
+                assert_eq!(parse_wire_type(&duplicate), None, "{duplicate}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_parse_variant_normalizes_server_order() {
     assert_eq!(
         parse_ch_type("Variant(UInt64, String, String, Nothing)"),

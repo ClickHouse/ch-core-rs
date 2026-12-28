@@ -3006,16 +3006,56 @@ fn variant_reordered(block: &ChType, schema: &ChType) -> bool {
 /// Whether two Variant member lists hold the same types, ignoring Variant
 /// member order at every depth.
 fn same_members(left: &[ChType], right: &[ChType]) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|member| {
-            right
-                .iter()
-                .any(|other| same_ignoring_variant_order(member, other))
-        })
+    if left.len() != right.len() {
+        return false;
+    }
+    // Distinct members can become equivalent when nested Variant order is ignored.
+    let mut matched = vec![false; right.len()];
+    for member in left {
+        let Some(index) = right
+            .iter()
+            .zip(&matched)
+            .position(|(other, &used)| !used && same_ignoring_variant_order(member, other))
+        else {
+            return false;
+        };
+        matched[index] = true;
+    }
+    true
+}
+
+/// Match the core's stable numeric sort, including ties in malformed metadata.
+fn same_enum_variants<V: Ord + Copy>(left: &[(String, V)], right: &[(String, V)]) -> bool {
+    fn sorted<V: Ord + Copy>(variants: &[(String, V)]) -> Vec<&(String, V)> {
+        let mut entries = variants.iter().collect::<Vec<_>>();
+        entries.sort_by_key(|(_, value)| *value);
+        entries
+    }
+
+    if left.len() != right.len() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let left_sorted = left.windows(2).all(|pair| pair[0].1 <= pair[1].1);
+    let right_sorted = right.windows(2).all(|pair| pair[0].1 <= pair[1].1);
+    match (left_sorted, right_sorted) {
+        (true, true) => false,
+        (true, false) => sorted(right).into_iter().eq(left),
+        (false, true) => sorted(left).into_iter().eq(right),
+        (false, false) => sorted(left) == sorted(right),
+    }
 }
 
 fn same_ignoring_variant_order(left: &ChType, right: &ChType) -> bool {
     match (left, right) {
+        (ChType::Enum8 { variants: left }, ChType::Enum8 { variants: right }) => {
+            same_enum_variants(left, right)
+        }
+        (ChType::Enum16 { variants: left }, ChType::Enum16 { variants: right }) => {
+            same_enum_variants(left, right)
+        }
         (ChType::Variant(left), ChType::Variant(right)) => same_members(left, right),
         (ChType::Nullable(left), ChType::Nullable(right))
         | (ChType::LowCardinality(left), ChType::LowCardinality(right))
@@ -3030,6 +3070,23 @@ fn same_ignoring_variant_order(left: &ChType, right: &ChType) -> bool {
                 inner: right,
             },
         ) => left_func == right_func && same_ignoring_variant_order(left, right),
+        (
+            ChType::AggregateFunction {
+                function: left_func,
+                arguments: left,
+            },
+            ChType::AggregateFunction {
+                function: right_func,
+                arguments: right,
+            },
+        ) => {
+            left_func == right_func
+                && left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(l, r)| same_ignoring_variant_order(l, r))
+        }
         (
             ChType::Json {
                 max_dynamic_paths: left_paths,

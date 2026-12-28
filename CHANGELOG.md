@@ -7,6 +7,17 @@ version; patch releases remain backward compatible.
 
 ## Unreleased
 
+- Sort `Enum8` and `Enum16` entries by numeric value in canonical Variant and
+  Dynamic member names, including enums nested in containers. Member ordering,
+  deduplication and Arrow unification across chunks now match ClickHouse even
+  when a parsed or hand-built `ChType` lists entries out of order. `Display`
+  and `parse_ch_type` still preserve the supplied enum entry order.
+- `parse_wire_type` and Native decode reject Variant alternatives that differ
+  only in enum entry order as duplicates. Native decode also rejects such
+  duplicates in Dynamic type tables.
+- In `ch-tcp-proto`, the Variant order check in `insert_data` matches `Enum8`
+  and `Enum16` members regardless of enum entry order.
+
 ## v0.3.6
 
 - Render `JSON(SKIP skip)` with a bare path, matching ClickHouse's Variant

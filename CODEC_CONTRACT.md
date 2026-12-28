@@ -942,8 +942,8 @@ server always emits the concrete keyword with explicit values, never a bare
 only two spellings `parse_ch_type` accepts.
 
 **Logical type:** `ChType::Enum8 { variants: Vec<(String, i8)> }` and
-`ChType::Enum16 { variants: Vec<(String, i16)> }`. The `variants` carry the
-name->value mapping in the server's emitted order, which is ascending by value.
+`ChType::Enum16 { variants: Vec<(String, i16)> }`. Parsing and `Display` preserve
+the supplied entry order. The server emits entries in ascending numeric order.
 
 **Wire payload:** byte-identical to the underlying integer: `Enum8` is raw
 little-endian `Int8` (1 byte/row), `Enum16` is raw little-endian `Int16` (2
@@ -969,9 +969,8 @@ timezone and precision.
 
 **Type-string format and name escaping:** the type string is `Enum8(` followed
 by the `'<name>' = <int>` pairs joined by exactly `, `, with exactly ` = `
-around each integer, then `)`. Pairs are sorted ascending by value in the
-emitted string. Values are explicit and may be negative (`Enum8` is the Int8
-range -128..=127, `Enum16` is the Int16 range -32768..=32767). Inside the single
+around each integer, then `)`. Values are explicit and may be negative.
+`Enum8` spans -128..=127 and `Enum16` spans -32768..=32767. Inside the single
 quotes the server uses `writeQuotedString` with
 `escape_quote_with_quote=false` and `escape_backslash_with_backslash=true`:
 `'` -> `\'`, `\` -> `\\`, backspace -> `\b`, formfeed -> `\f`, newline -> `\n`,
@@ -2361,8 +2360,10 @@ quoting. For the exact textual spelling, use
 `native::decode::native_header_columns` on the original Native block. This
 also works on the block from a TCP `InsertSchema` event.
 
-`native::decode::parse_ch_type` sorts Variant declarations by rendered names.
-It rejects a declaration if it contains a bare Tuple or Nested field name
+`native::decode::parse_ch_type` sorts and deduplicates Variant declarations by
+canonical name. Variant and Dynamic comparisons use ascending numeric order
+for every `Enum8` and `Enum16` in the name, including enums inside containers.
+The parser rejects a declaration if it contains a bare Tuple or Nested field name
 that needs quoting, such as `from`, `values` or `select`, and quoting changes
 the alternative sort order.
 
@@ -2629,8 +2630,8 @@ derive child counts and offsets, then every typed child is decoded in bulk
 through the existing recursive column path. Allocation is per routing buffer
 and child column, never per value; direct typed payloads keep the primitive
 read-into-Vec fast path. Encode validation proves occurrence-ordinal offsets,
-child lengths, direct-type legality and uniqueness, V1/V2 canonical child
-order, the single-SharedVariant invariant, and `max_types` before writing.
+child lengths, direct-type legality and uniqueness, V1/V2 placement relative
+to the single SharedVariant child, and `max_types` before writing.
 Unknown structure words, word 4 V3, direct Variant modes other than BASIC 0,
 out-of-range routing, duplicate/illegal types, and direct counts above 254 or
 `max_types` return `DecodeError::InvalidDynamic` or a precise unsupported-type
@@ -2651,10 +2652,10 @@ body layouts in `SerializationDynamic`, `SerializationDynamicHelpers`, and
 in `DataTypesBinaryEncoding` (`src/DataTypes/`). The structure selection,
 tables, ordering, SharedVariant shape, NULL values, flattened indexes, and
 version history above are **CONFIRMED** at `v26.6.1.1193-stable`. Stricter Rust
-rejection of overlong/nonterminating VarUInt input, canonical enforcement of a
-V1/V2 table, and retaining SharedVariant blobs without parsing their trailing
-payload are deliberate core policies, not claims about additional server
-validation.
+rejection of overlong/nonterminating VarUInt input, enforcement of the
+SharedVariant boundary in V1/V2 tables, and retaining SharedVariant blobs
+without parsing their trailing payload are deliberate core policies, not
+claims about additional server validation.
 
 ### JSON
 
@@ -3224,13 +3225,13 @@ one valid wire form, and encode commits to these:
   as the InsertSchema column of the same name in a different order. It pairs
   columns by name, as the server does, and walks both types, including JSON
   typed paths. It checks only Variant nodes. Members match regardless of
-  nested Variant order. When the schema has a Variant column, the check reads
-  the block headers in a second pass. A different member set, a Variant
-  against another type, and the Dynamic-to-String swap are left to the
-  server. Blocks queued before InsertSchema and Dynamic member order are not
-  checked. A client-built Variant with a different member set still relies on
-  the caller's order. The input must use
-  the exact flat or nested Arrow routing layout derived by `VariantColumn::try_new`; validation
+  nested Variant order or enum entry order. When the schema has a Variant
+  column, the check reads the block headers in a second pass. A different
+  member set, a Variant against another type, and the Dynamic-to-String swap
+  are left to the server. Blocks queued before InsertSchema and Dynamic member
+  order are not checked. A client-built Variant with a different member set
+  still relies on the caller's order. The input must use the exact flat or
+  nested Arrow routing layout derived by `VariantColumn::try_new`; validation
   checks every type id, occurrence offset, child length, and NULL child before
   writing. Alternative state suffixes are traversed in the same order after the
   bodies. A zero-row block writes no mode word or child prefix.
@@ -3245,7 +3246,7 @@ one valid wire form, and encode commits to these:
   SharedVariant must occupy its name-based slot so the server can reconstruct
   the full discriminator list from the typed table.
   A column without SharedVariant writes FLATTENED word 3 when enabled.
-  Otherwise, the encoder sorts its typed children by rendered name, inserts
+  Otherwise, the encoder sorts its typed children by canonical name, inserts
   an empty SharedVariant, and remaps the discriminator run. Validation checks
   type uniqueness, SharedVariant placement, limits, and child routing. A
   zero-row block writes no Dynamic structure or child prefix.

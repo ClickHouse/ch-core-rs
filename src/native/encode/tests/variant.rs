@@ -42,6 +42,40 @@ fn variant_encode_preserves_supplied_order() {
 }
 
 #[test]
+fn variant_encode_rejects_equivalent_enums() {
+    for (width, child) in [
+        ("Enum8", Column::Enum8(PrimitiveColumn::new(vec![-1]))),
+        ("Enum16", Column::Enum16(PrimitiveColumn::new(vec![-1]))),
+    ] {
+        for tuple in [false, true] {
+            let alternatives = ["'a' = -1, 'z' = 2", "'z' = 2, 'a' = -1"].map(|entries| {
+                let ty = parse_ch_type(&format!("{width}({entries})")).unwrap();
+                if tuple {
+                    ChType::Tuple(vec![(None, ty)])
+                } else {
+                    ty
+                }
+            });
+            let values = if tuple {
+                Column::Tuple(TupleColumn::new(vec![child.clone()], 1))
+            } else {
+                child.clone()
+            };
+            let mut batch = variant_batch();
+            batch.schema.fields[0].ch_type = ChType::Variant(alternatives.into());
+            batch.columns[0] = Column::Variant(
+                VariantColumn::try_new(&[0, 1], vec![values.clone(), values]).unwrap(),
+            );
+            batch.num_rows = 2;
+            assert!(matches!(
+                encode_block(&batch, &EncodeOptions::default()),
+                Err(EncodeError::UnsupportedType { .. })
+            ));
+        }
+    }
+}
+
+#[test]
 fn variant_encode_rejects_duplicates_as_unsupported() {
     let mut batch = variant_batch();
     for (alternative, child) in [
