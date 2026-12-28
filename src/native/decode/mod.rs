@@ -1081,7 +1081,7 @@ fn dynamic_type_entry(
     names: &mut std::collections::BTreeSet<String>,
     column: &str,
 ) -> Result<DynamicTypeEntry, DecodeError> {
-    let canonical_name = ch_type.to_string();
+    let canonical_name = ch_type.canonical_sort_name();
     if resolves_to_nothing(&ch_type) || !is_valid_variant_alternative(&ch_type) {
         return Err(invalid_dynamic(
             column,

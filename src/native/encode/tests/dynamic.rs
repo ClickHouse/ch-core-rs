@@ -178,6 +178,102 @@ fn default_shared_less_dynamic_encodes_v1_v2_with_empty_shared() {
 }
 
 #[test]
+fn shared_less_dynamic_sorts_enum_names_and_remaps_discriminators() {
+    let enum8 = |value| Column::Enum8(PrimitiveColumn::new(vec![value]));
+    let enum16 = |value| Column::Enum16(PrimitiveColumn::new(vec![value]));
+    let tuple = |value| Column::Tuple(TupleColumn::new(vec![enum8(value)], 1));
+    let children = [
+        ("Enum8('m' = 1, 'n' = 2)", enum8(2)),
+        ("Enum8('z' = 2, 'a' = 1)", enum8(1)),
+        ("Enum16('m' = -300, 'n' = 300)", enum16(300)),
+        ("Enum16('z' = 300, 'a' = -300)", enum16(-300)),
+        ("Tuple(Enum8('m' = 1, 'n' = 2))", tuple(2)),
+        ("Tuple(Enum8('z' = 2, 'a' = 1))", tuple(1)),
+    ];
+    let typed = children
+        .iter()
+        .map(|(name, values)| DynamicChild::Typed {
+            ch_type: parse_ch_type(name).unwrap(),
+            values: values.clone(),
+        })
+        .collect();
+    let dynamic = DynamicColumn::try_new(&[0, 1, 2, 3, 4, 5, u32::MAX], typed).unwrap();
+    let batch = ColBatch::new(
+        Schema::new(vec![Field {
+            name: "v".into(),
+            ch_type: ChType::Dynamic { max_types: 32 },
+        }]),
+        vec![Column::Dynamic(dynamic)],
+        7,
+    );
+
+    for (protocol_revision, version) in [(0, 1u64), (54473, 2)] {
+        let options = EncodeOptions {
+            protocol_revision,
+            ..EncodeOptions::default()
+        };
+        for binary in [false, true] {
+            let bytes = if binary {
+                encode_block_binary_types(&batch, &options)
+            } else {
+                encode_block(&batch, &options)
+            }
+            .unwrap();
+            let mut expected = version.to_le_bytes().to_vec();
+            if version == 1 {
+                expected.push(6);
+            }
+            expected.push(6);
+            // Enum16 < Enum8 < SharedVariant < Tuple. Within each pair 'a'
+            // sorts before 'm', even though the descriptor still starts with 'z'.
+            for index in [3, 2, 1, 0, 5, 4] {
+                let name = children[index].0;
+                if binary {
+                    write_binary_type(&mut expected, &parse_ch_type(name).unwrap());
+                } else {
+                    write_string(&mut expected, name.as_bytes());
+                }
+            }
+            expected.extend_from_slice(&0u64.to_le_bytes());
+            expected.extend_from_slice(&[3, 2, 1, 0, 6, 5, 255]);
+            expected.extend_from_slice(&(-300i16).to_le_bytes());
+            expected.extend_from_slice(&300i16.to_le_bytes());
+            expected.extend_from_slice(&[1, 2, 1, 2]);
+            assert!(bytes.ends_with(&expected), "V{version}, binary={binary}");
+        }
+    }
+}
+
+#[test]
+fn dynamic_rejects_equivalent_enum_children() {
+    use crate::column::DynamicColumnError;
+
+    let children = [
+        vec![("z".into(), 2), ("a".into(), 1)],
+        vec![("a".into(), 1), ("z".into(), 2)],
+    ]
+    .map(|variants| DynamicChild::Typed {
+        ch_type: ChType::Enum8 { variants },
+        values: Column::Enum8(PrimitiveColumn::new(vec![1])),
+    });
+    assert!(matches!(
+        DynamicColumn::try_new(&[0, 1], children.to_vec()),
+        Err(DynamicColumnError::DuplicateChild { .. })
+    ));
+    // Public fields allow bypassing the constructor. Encode must check too.
+    let mut batch = flattened_dynamic_batch();
+    batch.schema.fields[0].ch_type = ChType::Dynamic { max_types: 2 };
+    let Column::Dynamic(dynamic) = &mut batch.columns[0] else {
+        panic!("expected Dynamic")
+    };
+    dynamic.children = children.into();
+    assert!(matches!(
+        encode_block(&batch, &EncodeOptions::default()),
+        Err(EncodeError::InconsistentBatch { detail }) if detail.contains("duplicate direct type")
+    ));
+}
+
+#[test]
 fn default_shared_less_dynamic_enforces_v1_v2_count_limits() {
     // flattened_dynamic_batch carries 2 direct types over max_types=1, legal
     // for FLATTENED (the server expands overflow out of SharedVariant there)

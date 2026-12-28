@@ -4196,6 +4196,80 @@ fn insert_rejects_variant_reordered_against_insert_schema() {
 }
 
 #[test]
+fn insert_checks_variant_order_with_unsorted_enums() {
+    for (schema_type, reordered, matching) in [
+        (
+            "Variant(Enum8('a' = 1, 'z' = 2), UInt64)",
+            "Variant(UInt64, Enum8('z' = 2, 'a' = 1))",
+            "Variant(Enum8('z' = 2, 'a' = 1), UInt64)",
+        ),
+        (
+            "Variant(Tuple(Enum16('a' = -300, 'z' = 2)), UInt64)",
+            "Variant(UInt64, Tuple(Enum16('z' = 2, 'a' = -300)))",
+            "Variant(Tuple(Enum16('z' = 2, 'a' = -300)), UInt64)",
+        ),
+        (
+            "Variant(AggregateFunction(sum, Enum8('a' = 1, 'z' = 2)), UInt64)",
+            "Variant(UInt64, AggregateFunction(sum, Enum8('z' = 2, 'a' = 1)))",
+            "Variant(AggregateFunction(sum, Enum8('z' = 2, 'a' = 1)), UInt64)",
+        ),
+        (
+            "Variant(AggregateFunction(count, Variant(Enum8('a' = 1, 'z' = 2), UInt64)), String)",
+            "Variant(String, AggregateFunction(count, Variant(UInt64, Enum8('z' = 2, 'a' = 1))))",
+            "Variant(AggregateFunction(count, Variant(UInt64, Enum8('z' = 2, 'a' = 1))), String)",
+        ),
+    ] {
+        let schema = zero_row_block(&[("v", schema_type)]);
+        let mut engine = inserting_engine_with_schema(&schema, false);
+        let block = zero_row_block(&[("v", reordered)]);
+        assert_variant_order_mismatch(&mut engine, &block, "v", reordered, schema_type);
+
+        let block = zero_row_block(&[("v", matching)]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+
+    // The count state does not depend on its argument's Variant order.
+    let schema_type = "AggregateFunction(count, Variant(Enum8('a' = 1, 'z' = 2), UInt64))";
+    let schema = zero_row_block(&[("v", schema_type)]);
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    for block_type in [
+        "AggregateFunction(count, Variant(UInt64, Enum8('z' = 2, 'a' = 1)))",
+        "AggregateFunction(count, Variant(Enum8('z' = 2, 'a' = 1), UInt64))",
+    ] {
+        let block = zero_row_block(&[("v", block_type)]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+
+    // Sorting by value preserves the relative order of equal-value entries.
+    for kind in ["Enum8", "Enum16"] {
+        let schema_type = format!("Variant({kind}('m' = -1, 'z' = 13, 'a' = 13), UInt64)");
+        let schema = zero_row_block(&[("v", &schema_type)]);
+        let mut engine = inserting_engine_with_schema(&schema, false);
+        let reordered = format!("Variant(UInt64, {kind}('z' = 13, 'a' = 13, 'm' = -1))");
+        let block = zero_row_block(&[("v", &reordered)]);
+        assert_variant_order_mismatch(&mut engine, &block, "v", &reordered, &schema_type);
+
+        let different = format!("Variant(UInt64, {kind}('a' = 13, 'z' = 13, 'm' = -1))");
+        let block = zero_row_block(&[("v", &different)]);
+        engine.insert_data(&block).unwrap();
+        assert_eq!(&engine.take_output()[2..], block);
+    }
+}
+
+#[test]
+fn insert_matches_each_variant_member_once() {
+    let schema = zero_row_block(&[("v", "Variant(Array(Variant(String, UInt64)), UInt8)")]);
+    let mut engine = inserting_engine_with_schema(&schema, false);
+    // Both arrays match the first schema member. Neither matches UInt8.
+    let block_type = "Variant(Array(Variant(String, UInt64)), Array(Variant(UInt64, String)))";
+    let block = zero_row_block(&[("v", block_type)]);
+    engine.insert_data(&block).unwrap();
+    assert_eq!(&engine.take_output()[2..], block);
+}
+
+#[test]
 fn insert_checks_variant_order_with_unsorted_json_skip_regexps() {
     let schema_type = "Variant(JSON(SKIP REGEXP 'a', SKIP REGEXP 'b'), JSON(SKIP c))";
     let schema = zero_row_block(&[("v", schema_type)]);

@@ -771,6 +771,14 @@ pub enum DynamicChild {
 }
 
 impl DynamicChild {
+    /// Identity used for Dynamic child ordering, validation and Arrow unification.
+    pub(crate) fn canonical_sort_name(&self) -> String {
+        match self {
+            Self::Typed { ch_type, .. } => ch_type.canonical_sort_name(),
+            Self::Shared(_) => "SharedVariant".to_string(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             DynamicChild::Typed { values, .. } => values.len(),
@@ -874,10 +882,7 @@ impl DynamicColumn {
     ) -> Result<Self, DynamicColumnError> {
         let mut child_names = std::collections::BTreeSet::new();
         for child in &children {
-            let name = match child {
-                DynamicChild::Typed { ch_type, .. } => ch_type.to_string(),
-                DynamicChild::Shared(_) => "SharedVariant".to_string(),
-            };
+            let name = child.canonical_sort_name();
             if !child_names.insert(name.clone()) {
                 return Err(DynamicColumnError::DuplicateChild { name });
             }

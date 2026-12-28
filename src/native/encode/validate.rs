@@ -1544,7 +1544,7 @@ fn validate_dynamic<'a>(
     let mut typed_names = std::collections::HashSet::with_capacity(direct_count);
     for (index, child) in col.children.iter().enumerate() {
         if let DynamicChild::Typed { ch_type, .. } = child {
-            let name = ch_type.to_string();
+            let name = ch_type.canonical_sort_name();
             if shared_index
                 .is_some_and(|shared| (index < shared) != (name.as_str() < "SharedVariant"))
             {

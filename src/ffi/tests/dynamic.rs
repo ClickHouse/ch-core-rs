@@ -89,6 +89,81 @@ fn export_batch_schema_and_array_for_dynamic() {
 }
 
 #[test]
+fn dynamic_export_matches_enum_children_by_value_sorted_name() {
+    let [mut first, second] = [
+        vec![("z".into(), 2), ("a".into(), 1)],
+        vec![("a".into(), 1), ("z".into(), 2)],
+    ]
+    .map(|variants| {
+        DynamicColumn::try_new(
+            &[0],
+            vec![DynamicChild::Typed {
+                ch_type: ChType::Enum8 { variants },
+                values: Column::Enum8(PrimitiveColumn::new(vec![1])),
+            }],
+        )
+        .unwrap()
+    });
+    let plan = build_dynamic_plan(&[(0, &first), (1, &second)], 2).unwrap();
+    assert_eq!(plan.children.len(), 1);
+    assert_eq!(plan.chunk_remaps, [Some(vec![0]), Some(vec![0])]);
+
+    first.children.extend(second.children);
+    assert!(matches!(
+        check_dynamic_column_export(&first),
+        Err(ExportError::DynamicDuplicateChild { .. })
+    ));
+    assert!(matches!(
+        build_dynamic_plan(&[(0, &first)], 1),
+        Err(ExportError::DynamicDuplicateChild { .. })
+    ));
+}
+
+#[test]
+fn stream_unifies_dynamic_enum_children_across_entry_orders() {
+    let batches = [
+        (vec![("z".into(), 2), ("a".into(), 1)], 2),
+        (vec![("a".into(), 1), ("z".into(), 2)], 1),
+    ]
+    .map(|(variants, value)| {
+        dynamic_batch(
+            DynamicChild::Typed {
+                ch_type: ChType::Enum8 { variants },
+                values: Column::Enum8(PrimitiveColumn::new(vec![value])),
+            },
+            &[0],
+        )
+    });
+
+    // Safety: the stream owns both batches. Read each initialized Arrow output
+    // only after its callback succeeds and release it after its last use.
+    unsafe {
+        let mut stream: ArrowArrayStream = std::mem::zeroed();
+        export_chunks_to_stream(batches[0].schema.clone(), batches.into(), &mut stream);
+        let mut schema: ArrowSchema = std::mem::zeroed();
+        assert_eq!((stream.get_schema.unwrap())(&mut stream, &mut schema), 0);
+        let dynamic = &**schema.children;
+        assert_eq!(dynamic.n_children, 2); // One enum and Null.
+        assert_eq!(CStr::from_ptr((**dynamic.children).format).to_bytes(), b"c");
+
+        for expected in [2, 1] {
+            let mut batch: ArrowArray = std::mem::zeroed();
+            assert_eq!((stream.get_next.unwrap())(&mut stream, &mut batch), 0);
+            assert_eq!(batch.length, 1);
+            let dynamic = &**batch.children;
+            assert_eq!(dynamic.n_children, 2);
+            assert_eq!(*(*dynamic.buffers).cast::<i8>(), 0);
+            let child = &**dynamic.children;
+            assert_eq!(child.length, 1);
+            assert_eq!(*(*child.buffers.add(1)).cast::<i8>(), expected);
+            (batch.release.unwrap())(&mut batch);
+        }
+        (schema.release.unwrap())(&mut schema);
+        (stream.release.unwrap())(&mut stream);
+    }
+}
+
+#[test]
 fn stream_unifies_block_local_dynamic_children() {
     let string_batch = dynamic_batch(
         DynamicChild::Typed {
