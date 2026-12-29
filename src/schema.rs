@@ -545,7 +545,17 @@ impl ChType {
     /// sorts enum entries by value in `EnumValues` before `DataTypeEnum::generateName`,
     /// including when the enum contributes to a containing type's name.
     pub(crate) fn canonical_sort_name(&self) -> String {
-        TypeName::<true>(self).to_string()
+        self.sort_name_with_bare(BareKeywords::default())
+    }
+
+    /// [`Self::canonical_sort_name`] as printed by a server that leaves the
+    /// names in `bare` unquoted.
+    pub(crate) fn sort_name_with_bare(&self, bare: BareKeywords) -> String {
+        let style = NameStyle {
+            sort_enums: true,
+            bare,
+        };
+        TypeName(self, style).to_string()
     }
 }
 
@@ -557,15 +567,22 @@ impl ChType {
 /// rejects them by design.
 impl std::fmt::Display for ChType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        TypeName::<false>(self).fmt(f)
+        TypeName(self, NameStyle::default()).fmt(f)
     }
 }
 
 /// Share all spelling and escaping rules between Display and comparison keys.
-struct TypeName<'a, const SORT_ENUMS: bool>(&'a ChType);
+struct TypeName<'a>(&'a ChType, NameStyle);
 
-impl<const SORT_ENUMS: bool> std::fmt::Display for TypeName<'_, SORT_ENUMS> {
+#[derive(Clone, Copy, Default)]
+struct NameStyle {
+    sort_enums: bool,
+    bare: BareKeywords,
+}
+
+impl std::fmt::Display for TypeName<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let style = self.1;
         match self.0 {
             ChType::Nothing => write!(f, "Nothing"),
             ChType::Bool => write!(f, "Bool"),
@@ -614,22 +631,26 @@ impl<const SORT_ENUMS: bool> std::fmt::Display for TypeName<'_, SORT_ENUMS> {
             ChType::Decimal {
                 precision, scale, ..
             } => write!(f, "Decimal({precision}, {scale})"),
-            ChType::Enum8 { variants } => write_enum(f, "Enum8", variants, SORT_ENUMS),
-            ChType::Enum16 { variants } => write_enum(f, "Enum16", variants, SORT_ENUMS),
-            ChType::Nullable(inner) => write!(f, "Nullable({})", Self(inner)),
-            ChType::LowCardinality(inner) => write!(f, "LowCardinality({})", Self(inner)),
-            ChType::Array(inner) => write!(f, "Array({})", Self(inner)),
-            ChType::Tuple(elements) => write_tuple::<SORT_ENUMS>(f, elements),
+            ChType::Enum8 { variants } => write_enum(f, "Enum8", variants, style.sort_enums),
+            ChType::Enum16 { variants } => write_enum(f, "Enum16", variants, style.sort_enums),
+            ChType::Nullable(inner) => write!(f, "Nullable({})", Self(inner, style)),
+            ChType::LowCardinality(inner) => {
+                write!(f, "LowCardinality({})", Self(inner, style))
+            }
+            ChType::Array(inner) => write!(f, "Array({})", Self(inner, style)),
+            ChType::Tuple(elements) => write_tuple(f, style, elements),
             // The canonical server form (`DataTypeMap::doGetName`): the two
             // type arguments only, comma-space separated, no element names.
-            ChType::Map(key, value) => write!(f, "Map({}, {})", Self(key), Self(value)),
+            ChType::Map(key, value) => {
+                write!(f, "Map({}, {})", Self(key, style), Self(value, style))
+            }
             ChType::Variant(alternatives) => {
                 write!(f, "Variant(")?;
                 for (i, alternative) in alternatives.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    Self(alternative).fmt(f)?;
+                    Self(alternative, style).fmt(f)?;
                 }
                 write!(f, ")")
             }
@@ -639,7 +660,7 @@ impl<const SORT_ENUMS: bool> std::fmt::Display for TypeName<'_, SORT_ENUMS> {
             // the exact spelling the server emits and round-trips through the
             // parser.
             ChType::SimpleAggregateFunction { func, inner } => {
-                write!(f, "SimpleAggregateFunction({func}, {})", Self(inner))
+                write!(f, "SimpleAggregateFunction({func}, {})", Self(inner, style))
             }
             ChType::AggregateFunction {
                 function,
@@ -647,22 +668,23 @@ impl<const SORT_ENUMS: bool> std::fmt::Display for TypeName<'_, SORT_ENUMS> {
             } => {
                 write!(f, "AggregateFunction({function}")?;
                 for argument in arguments {
-                    write!(f, ", {}", Self(argument))?;
+                    write!(f, ", {}", Self(argument, style))?;
                 }
                 write!(f, ")")
             }
             // The bare alias spelling, never the expanded form.
             ChType::Geo(kind) => write!(f, "{}", kind.name()),
             ChType::Geometry => write!(f, "Geometry"),
-            ChType::Nested(fields) => write_nested::<SORT_ENUMS>(f, fields),
+            ChType::Nested(fields) => write_nested(f, style, fields),
             ChType::Json {
                 max_dynamic_paths,
                 max_dynamic_types,
                 typed_paths,
                 skip_paths,
                 skip_regexps,
-            } => write_json::<SORT_ENUMS>(
+            } => write_json(
                 f,
+                style,
                 *max_dynamic_paths,
                 *max_dynamic_types,
                 typed_paths,
@@ -680,8 +702,9 @@ impl<const SORT_ENUMS: bool> std::fmt::Display for TypeName<'_, SORT_ENUMS> {
 /// paths, and `SKIP REGEXP` entries in order. Paths use [`back_quote_if_need`],
 /// with forced quoting for typed paths named `skip` in any case. Regexps use
 /// single-quoted string escaping via [`escape_enum_name`].
-fn write_json<const SORT_ENUMS: bool>(
+fn write_json(
     f: &mut std::fmt::Formatter<'_>,
+    style: NameStyle,
     max_dynamic_paths: u32,
     max_dynamic_types: u8,
     typed_paths: &[(String, ChType)],
@@ -719,14 +742,14 @@ fn write_json<const SORT_ENUMS: bool>(
         if path.eq_ignore_ascii_case("skip") {
             write!(f, "`{path}`")?;
         } else {
-            back_quote_if_need(f, path)?;
+            back_quote_if_need(f, path, style.bare)?;
         }
-        write!(f, " {}", TypeName::<SORT_ENUMS>(ch_type))?;
+        write!(f, " {}", TypeName(ch_type, style))?;
     }
     for path in skip_paths {
         sep(f)?;
         write!(f, "SKIP ")?;
-        back_quote_if_need(f, path)?;
+        back_quote_if_need(f, path, style.bare)?;
     }
     for regex in skip_regexps {
         sep(f)?;
@@ -740,8 +763,9 @@ fn write_json<const SORT_ENUMS: bool>(
 /// quoted by the same `backQuoteIfNeed` rules as named `Tuple` elements
 /// (confirmed at v26.6.1.1193-stable, `DataTypeNested.cpp` renders each name
 /// with `backQuoteIfNeed` exactly like `DataTypeTuple`).
-fn write_nested<const SORT_ENUMS: bool>(
+fn write_nested(
     f: &mut std::fmt::Formatter<'_>,
+    style: NameStyle,
     fields: &[(String, ChType)],
 ) -> std::fmt::Result {
     write!(f, "Nested(")?;
@@ -749,8 +773,8 @@ fn write_nested<const SORT_ENUMS: bool>(
         if i > 0 {
             write!(f, ", ")?;
         }
-        back_quote_if_need(f, name)?;
-        write!(f, " {}", TypeName::<SORT_ENUMS>(ch_type))?;
+        back_quote_if_need(f, name, style.bare)?;
+        write!(f, " {}", TypeName(ch_type, style))?;
     }
     write!(f, ")")
 }
@@ -763,8 +787,9 @@ fn write_nested<const SORT_ENUMS: bool>(
 /// `DataTypeTuple::doGetName` runs each name through `backQuoteIfNeed`
 /// ([`back_quote_if_need`]), confirmed at v26.6.1.1193-stable
 /// (`src/DataTypes/DataTypeTuple.cpp`, `src/Common/quoteString.cpp`).
-fn write_tuple<const SORT_ENUMS: bool>(
+fn write_tuple(
     f: &mut std::fmt::Formatter<'_>,
+    style: NameStyle,
     elements: &[(Option<String>, ChType)],
 ) -> std::fmt::Result {
     write!(f, "Tuple(")?;
@@ -773,10 +798,10 @@ fn write_tuple<const SORT_ENUMS: bool>(
             write!(f, ", ")?;
         }
         if let Some(name) = name {
-            back_quote_if_need(f, name)?;
+            back_quote_if_need(f, name, style.bare)?;
             write!(f, " ")?;
         }
-        write!(f, "{}", TypeName::<SORT_ENUMS>(ch_type))?;
+        write!(f, "{}", TypeName(ch_type, style))?;
     }
     write!(f, ")")
 }
@@ -801,22 +826,47 @@ pub(crate) fn is_ascii_identifier(name: &str) -> bool {
 /// would read back as the NULL keyword), and not one of the case-insensitive
 /// keywords the server always quotes.
 pub(crate) fn is_bare_identifier(name: &str) -> bool {
-    // Any-case "null" is excluded by isValidIdentifier itself; the keyword set
-    // below is what writeProbablyBackQuotedString additionally quotes even
-    // though the shape is a valid identifier (case-insensitive).
-    is_ascii_identifier(name)
-        && !name.eq_ignore_ascii_case("null")
-        && !name.eq_ignore_ascii_case("distinct")
-        && !name.eq_ignore_ascii_case("all")
-        && !name.eq_ignore_ascii_case("table")
-        && !name.eq_ignore_ascii_case("select")
-        && !name.eq_ignore_ascii_case("from")
-        && !name.eq_ignore_ascii_case("values")
+    is_ascii_identifier(name) && quoted_keyword_bit(name) == 0
+}
+
+/// `null` is excluded by `isValidIdentifier` itself. `writeProbablyBackQuotedString`
+/// quotes the rest, and older servers quote fewer of them.
+const QUOTED_KEYWORDS: [&str; 7] = [
+    "null", "distinct", "all", "table", "select", "from", "values",
+];
+
+fn quoted_keyword_bit(name: &str) -> u8 {
+    QUOTED_KEYWORDS
+        .iter()
+        .position(|keyword| name.eq_ignore_ascii_case(keyword))
+        .map_or(0, |index| 1 << index)
+}
+
+/// The [`QUOTED_KEYWORDS`] that a type string spells without quotes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BareKeywords(u8);
+
+impl BareKeywords {
+    pub(crate) fn insert(&mut self, name: &str) {
+        self.0 |= quoted_keyword_bit(name);
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    fn contains(self, name: &str) -> bool {
+        self.0 & quoted_keyword_bit(name) != 0
+    }
 }
 
 /// Backtick-quote a name when [`is_bare_identifier`] says the server would.
-pub(crate) fn back_quote_if_need(f: &mut std::fmt::Formatter<'_>, name: &str) -> std::fmt::Result {
-    if is_bare_identifier(name) {
+fn back_quote_if_need(
+    f: &mut std::fmt::Formatter<'_>,
+    name: &str,
+    bare: BareKeywords,
+) -> std::fmt::Result {
+    if is_bare_identifier(name) || bare.contains(name) {
         write!(f, "{name}")
     } else {
         write!(f, "`{}`", escape_back_quoted(name))
@@ -886,7 +936,7 @@ fn write_enum<V: std::fmt::Display + Ord + Copy>(
 /// backslash-escaped, the C0 control bytes the server names get their letter
 /// escapes, and every other byte passes through unchanged (notably `,` and `=`,
 /// which is why the parser cannot split on them).
-pub(crate) fn escape_enum_name(name: &str) -> String {
+fn escape_enum_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {

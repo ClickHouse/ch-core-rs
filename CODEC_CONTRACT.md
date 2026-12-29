@@ -2365,7 +2365,9 @@ canonical name. Variant and Dynamic comparisons use ascending numeric order
 for every `Enum8` and `Enum16` in the name, including enums inside containers.
 The parser rejects a declaration if it contains a bare Tuple or Nested field name
 that needs quoting, such as `from`, `values` or `select`, and quoting changes
-the alternative sort order.
+the alternative sort order. A keyword spelled bare anywhere in a Variant counts as
+bare throughout that Variant. Alternatives that differ only in name quoting are
+duplicates.
 
 **Wire payload:** direct `FORMAT Native` always uses BASIC Variant
 serialization at the pinned server tag. For a block with rows, the complete

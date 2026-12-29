@@ -15,6 +15,8 @@ version; patch releases remain backward compatible.
 - `parse_wire_type` and Native decode reject Variant alternatives that differ
   only in enum entry order as duplicates. Native decode also rejects such
   duplicates in Dynamic type tables.
+- `parse_ch_type` merges Variant alternatives that differ only in the quoting of
+  field names. It rejected them before.
 - In `ch-tcp-proto`, the Variant order check in `insert_data` matches `Enum8`
   and `Enum16` members regardless of enum entry order.
 

@@ -72,10 +72,30 @@ pub(crate) fn parse_text_header(type_name: &str) -> Option<ChType> {
 
 #[derive(Clone, Copy)]
 enum TypeParseMode<'a> {
-    // Track bare field names that need quoting within the current Variant.
-    Logical(Option<&'a Cell<bool>>),
+    // Track bare names that need quoting within the current Variant.
+    Logical(Option<&'a Cell<BareNames>>),
     Wire,
     TextHeader,
+}
+
+/// Names in a Variant declaration spelled bare although the server now quotes them.
+#[derive(Clone, Copy, Default)]
+struct BareNames {
+    keywords: crate::schema::BareKeywords,
+    /// Only a Tuple or Nested field turns the order check on. JSON paths just
+    /// take part in it.
+    has_field: bool,
+}
+
+impl TypeParseMode<'_> {
+    fn note_bare_name(self, name: &str, is_field: bool) {
+        if let Self::Logical(Some(cell)) = self {
+            let mut seen = cell.get();
+            seen.keywords.insert(name);
+            seen.has_field |= is_field && !crate::schema::is_bare_identifier(name);
+            cell.set(seen);
+        }
+    }
 }
 
 /// Rewrite insignificant whitespace in a type name to the canonical spacing
@@ -259,33 +279,23 @@ fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -
                 }
                 return (!alternatives.is_empty()).then_some(ChType::Variant(alternatives));
             }
-            let legacy_keyword = Cell::new(false);
-            let alternative_mode = TypeParseMode::Logical(Some(&legacy_keyword));
+            let bare_names = Cell::new(BareNames::default());
             let mut alternatives = Vec::with_capacity(parts.len());
             for part in parts {
-                let name = part.trim_matches(' ');
-                alternatives.push((
-                    name,
-                    parse_ch_type_depth(name, depth + 1, alternative_mode)?,
-                ));
+                alternatives.push(parse_ch_type_depth(
+                    part.trim_matches(' '),
+                    depth + 1,
+                    TypeParseMode::Logical(Some(&bare_names)),
+                )?);
             }
+            let bare_names = bare_names.get();
             if let TypeParseMode::Logical(Some(outer)) = mode {
-                outer.set(outer.get() || legacy_keyword.get());
+                let mut merged = outer.get();
+                merged.keywords.merge(bare_names.keywords);
+                merged.has_field |= bare_names.has_field;
+                outer.set(merged);
             }
-            let check_order = legacy_keyword.get();
-            let normalized = if check_order {
-                let mut named_alternatives = Vec::with_capacity(alternatives.len());
-                for (name, ty) in alternatives {
-                    let wire_name = format_input_quoted_name(name, depth + 1)?;
-                    named_alternatives.push((Some(wire_name), ty));
-                }
-                normalize_named_variant_alternatives(named_alternatives)
-            } else {
-                normalize_named_variant_alternatives(
-                    alternatives.into_iter().map(|(_, ty)| (None, ty)),
-                )
-            };
-            return normalized.map(ChType::Variant);
+            return normalize_variant_alternatives(alternatives, bare_names).map(ChType::Variant);
         }
     }
 
@@ -876,228 +886,16 @@ fn unsupported_type_name<const ENCODE: bool>(ch_type: &ChType) -> Option<String>
     }
 }
 
-/// Render a validated alternative for the legacy order check.
-fn format_input_quoted_name(type_name: &str, depth: usize) -> Option<String> {
-    format_input_quoted_parts(type_name, depth).map(|(_, quoted, _)| quoted)
-}
-
-/// Return the canonical sort key, the name with input quoting, and whether
-/// the type resolves to `Nothing`. Build both names in one traversal so a
-/// nested Variant never re-enters the logical parser to get its sort key.
-fn format_input_quoted_parts(type_name: &str, depth: usize) -> Option<(String, String, bool)> {
-    if depth > MAX_TYPE_DEPTH {
-        return None;
-    }
-    let leaf = || {
-        let ty = parse_ch_type_depth(type_name, depth, TypeParseMode::Logical(None))?;
-        let name = ty.canonical_sort_name();
-        Some((name.clone(), name, resolves_to_nothing(&ty)))
-    };
-    let Some((head, inner)) = type_name.strip_suffix(')').and_then(|s| s.split_once('(')) else {
-        return leaf();
-    };
-    let inner = inner.trim_matches(' ');
-    let mut canon_args = Vec::new();
-    let mut quoted_args = Vec::new();
-    match head {
-        "Nullable" | "LowCardinality" | "Array" => {
-            let (c, q, _) = format_input_quoted_parts(inner, depth + 1)?;
-            return Some((format!("{head}({c})"), format!("{head}({q})"), false));
-        }
-        "Variant" => {
-            let parts = split_top_level_commas(inner)?;
-            if parts.len() > u8::MAX as usize {
-                return None;
-            }
-            // Sort by the canonical key, even when the input quotes a field
-            // differently. As in the logical parser, the last duplicate wins.
-            let mut members = BTreeMap::new();
-            for part in parts {
-                let (c, q, is_nothing) =
-                    format_input_quoted_parts(part.trim_matches(' '), depth + 1)?;
-                if is_nothing {
-                    continue;
-                }
-                members.insert(c, q);
-            }
-            if members.is_empty() {
-                return None;
-            }
-            (canon_args, quoted_args) = members.into_iter().unzip();
-        }
-        "Tuple" | "Nested" => {
-            if inner.is_empty() {
-                return (head == "Tuple").then(|| ("Tuple()".into(), "Tuple()".into(), false));
-            }
-            // Nested expands to Array(Tuple(...)).
-            let field_depth = depth + if head == "Nested" { 2 } else { 1 };
-            for part in split_top_level_commas(inner)? {
-                let part = part.trim_matches(' ');
-                if part.starts_with('`') {
-                    let mut pos = 1;
-                    let name = parse_back_quoted_name(part.as_bytes(), &mut pos)?;
-                    let rest = part.get(pos..)?.trim_matches(' ');
-                    let (c, q, _) = format_input_quoted_parts(rest, field_depth)?;
-                    let name = format_back_quoted_if_need(&name);
-                    canon_args.push(format!("{name} {c}"));
-                    quoted_args.push(format!("{name} {q}"));
-                } else if let Some((first, rest)) = part
-                    .split_once(' ')
-                    .filter(|(first, _)| crate::schema::is_ascii_identifier(first))
-                {
-                    let (c, q, _) = format_input_quoted_parts(rest.trim_matches(' '), field_depth)?;
-                    canon_args.push(format!("{} {c}", format_back_quoted_if_need(first)));
-                    quoted_args.push(format!("{first} {q}"));
-                } else if head == "Tuple" {
-                    let (c, q, _) = format_input_quoted_parts(part, field_depth)?;
-                    canon_args.push(c);
-                    quoted_args.push(q);
-                } else {
-                    return None;
-                }
-            }
-        }
-        "SimpleAggregateFunction" | "AggregateFunction" => {
-            let parts = split_top_level_commas(inner)?;
-            let (func, types) = parts.split_first()?;
-            let func = func.trim_matches(' ');
-            if func.is_empty() || (head == "SimpleAggregateFunction" && types.len() != 1) {
-                return None;
-            }
-            // Literal function parameters are opaque, even if they look like types.
-            if head == "SimpleAggregateFunction" {
-                let (c, q, is_nothing) =
-                    format_input_quoted_parts(types[0].trim_matches(' '), depth + 1)?;
-                return Some((
-                    format!("{head}({func}, {c})"),
-                    format!("{head}({func}, {q})"),
-                    is_nothing,
-                ));
-            }
-            canon_args.push(func.to_string());
-            quoted_args.push(func.to_string());
-            for ty in types {
-                let (c, q, _) = format_input_quoted_parts(ty.trim_matches(' '), depth + 1)?;
-                canon_args.push(c);
-                quoted_args.push(q);
-            }
-        }
-        "Map" => {
-            let parts = split_top_level_commas(inner)?;
-            if parts.len() != 2 {
-                return None;
-            }
-            for part in parts {
-                let (c, q, _) = format_input_quoted_parts(part.trim_matches(' '), depth + 1)?;
-                canon_args.push(c);
-                quoted_args.push(q);
-            }
-        }
-        "JSON" => {
-            if inner.is_empty() {
-                return Some(("JSON".into(), "JSON".into(), false));
-            }
-            let mut max_types = None;
-            let mut max_paths = None;
-            let mut typed_paths = BTreeMap::new();
-            let mut skip_paths = BTreeMap::new();
-            let mut skip_regexps = Vec::new();
-            for part in split_top_level_commas(inner)? {
-                let part = part.trim_matches(' ');
-                if let Some(value) = json_named_argument(part, "max_dynamic_types") {
-                    let value = value.parse::<u8>().ok()?;
-                    if value > JSON_MAX_DYNAMIC_TYPES || max_types.replace(value).is_some() {
-                        return None;
-                    }
-                } else if let Some(value) = json_named_argument(part, "max_dynamic_paths") {
-                    let value = value.parse::<u32>().ok()?;
-                    if value > JSON_MAX_DYNAMIC_PATHS || max_paths.replace(value).is_some() {
-                        return None;
-                    }
-                } else if let Some(regex) = part.strip_prefix("SKIP REGEXP ") {
-                    skip_regexps.push(parse_single_quoted_literal(regex.trim_matches(' '))?);
-                } else if let Some(path) = part.strip_prefix("SKIP ") {
-                    let path = path.trim_matches(' ');
-                    let parsed_path = parse_json_path_token(path)?;
-                    let keep_bare =
-                        !path.starts_with('`') && crate::schema::is_ascii_identifier(&parsed_path);
-                    skip_paths.insert(parsed_path, keep_bare);
-                } else {
-                    let (path, rest) = split_json_typed_path(part)?;
-                    let keep_bare = !part.starts_with('`')
-                        && crate::schema::is_ascii_identifier(&path)
-                        && !path.eq_ignore_ascii_case("skip");
-                    let (c, q, _) = format_input_quoted_parts(rest, depth + 1)?;
-                    if typed_paths.insert(path, (keep_bare, c, q)).is_some()
-                        || typed_paths.len() > JSON_MAX_TYPED_PATHS
-                    {
-                        return None;
-                    }
-                }
-            }
-            if let Some(v) = max_types.filter(|&v| v != JSON_DEFAULT_MAX_DYNAMIC_TYPES) {
-                canon_args.push(format!("max_dynamic_types={v}"));
-            }
-            if let Some(v) = max_paths.filter(|&v| v != JSON_DEFAULT_MAX_DYNAMIC_PATHS) {
-                canon_args.push(format!("max_dynamic_paths={v}"));
-            }
-            quoted_args.clone_from(&canon_args);
-            for (path, (keep_bare, c, q)) in typed_paths {
-                let canon_name = if path.eq_ignore_ascii_case("skip") {
-                    format!("`{path}`")
-                } else {
-                    format_back_quoted_if_need(&path)
-                };
-                let quoted_name = if keep_bare { path } else { canon_name.clone() };
-                canon_args.push(format!("{canon_name} {c}"));
-                quoted_args.push(format!("{quoted_name} {q}"));
-            }
-            for (path, keep_bare) in skip_paths {
-                let canon_name = format_back_quoted_if_need(&path);
-                let quoted_name = if keep_bare { path } else { canon_name.clone() };
-                canon_args.push(format!("SKIP {canon_name}"));
-                quoted_args.push(format!("SKIP {quoted_name}"));
-            }
-            skip_regexps.sort_unstable();
-            for regex in skip_regexps {
-                let arg = format!("SKIP REGEXP '{}'", crate::schema::escape_enum_name(&regex));
-                canon_args.push(arg.clone());
-                quoted_args.push(arg);
-            }
-            if canon_args.is_empty() {
-                return Some(("JSON".into(), "JSON".into(), false));
-            }
-        }
-        _ => return leaf(),
-    }
-    Some((
-        format!("{head}({})", canon_args.join(", ")),
-        format!("{head}({})", quoted_args.join(", ")),
-        false,
-    ))
-}
-
-fn format_back_quoted_if_need(name: &str) -> String {
-    struct Identifier<'a>(&'a str);
-
-    impl std::fmt::Display for Identifier<'_> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            crate::schema::back_quote_if_need(f, self.0)
-        }
-    }
-
-    Identifier(name).to_string()
-}
-
 /// Sort and deduplicate a Variant declaration by full canonical type names.
-fn normalize_named_variant_alternatives(
-    alternatives: impl IntoIterator<Item = (Option<String>, ChType)>,
+///
+/// A server that prints a keyword bare also sorts by that spelling, so reject
+/// the declaration if the names spelled bare in the input change the order.
+fn normalize_variant_alternatives(
+    alternatives: Vec<ChType>,
+    bare_names: BareNames,
 ) -> Option<Vec<ChType>> {
-    use std::collections::btree_map::Entry;
-
     let mut canonical = BTreeMap::new();
-    let mut check_order = false;
-    for (wire_name, alternative) in alternatives {
+    for alternative in alternatives {
         // The server's `DataTypeVariant` constructor drops an alternative via
         // `isNothing(type)`, which tests the PHYSICAL type id, not the decorated
         // name. `SimpleAggregateFunction` is a pure name decoration
@@ -1114,35 +912,22 @@ fn normalize_named_variant_alternatives(
         if !is_valid_variant_alternative(&alternative) {
             return None;
         }
-        let canonical_name = alternative.canonical_sort_name();
-        check_order |= wire_name
-            .as_deref()
-            .is_some_and(|name| name != canonical_name);
-        match canonical.entry(canonical_name) {
-            Entry::Vacant(entry) => {
-                entry.insert((wire_name, alternative));
-            }
-            Entry::Occupied(mut entry) if entry.get().0 == wire_name => {
-                entry.get_mut().1 = alternative;
-            }
-            Entry::Occupied(_) => return None,
-        }
+        canonical.insert(alternative.canonical_sort_name(), alternative);
     }
     if !(1..=u8::MAX as usize).contains(&canonical.len()) {
         return None;
     }
-    // Different quoting can change which alternative a wire discriminator names.
-    if check_order {
-        let mut previous = None;
-        for (canonical_name, (wire_name, _)) in &canonical {
-            let name = wire_name.as_deref().unwrap_or(canonical_name.as_str());
-            if previous.is_some_and(|prev| prev >= name) {
-                return None;
-            }
-            previous = Some(name);
+    let alternatives: Vec<ChType> = canonical.into_values().collect();
+    if bare_names.has_field {
+        let names: Vec<String> = alternatives
+            .iter()
+            .map(|ty| ty.sort_name_with_bare(bare_names.keywords))
+            .collect();
+        if names.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return None;
         }
     }
-    Some(canonical.into_values().map(|(_, ty)| ty).collect())
+    Some(alternatives)
 }
 
 /// Whether `alternative`'s physical type is `Nothing` after resolving every
@@ -1283,9 +1068,14 @@ fn parse_json_arguments(inner: &str, depth: usize, mode: TypeParseMode<'_>) -> O
             } else if let Some(regex) = part.strip_prefix("SKIP REGEXP ") {
                 skip_regexps.push(parse_single_quoted_literal(regex.trim_matches(' '))?);
             } else if let Some(path) = part.strip_prefix("SKIP ") {
-                skip_paths.push(parse_json_path_token(path.trim_matches(' '))?);
+                let path = path.trim_matches(' ');
+                mode.note_bare_name(path, false);
+                skip_paths.push(parse_json_path_token(path)?);
             } else {
                 let (path, rest) = split_json_typed_path(part)?;
+                if !part.starts_with('`') {
+                    mode.note_bare_name(&path, false);
+                }
                 typed_paths.push((path, parse_ch_type_depth(rest, depth + 1, mode)?));
             }
         }
@@ -1717,11 +1507,7 @@ fn parse_tuple_element(
                 return None; // a name with no type
             }
             let ch_type = parse_ch_type_depth(rest, depth + 1, mode)?;
-            if let TypeParseMode::Logical(Some(legacy_keyword)) = mode {
-                if !crate::schema::is_bare_identifier(first) {
-                    legacy_keyword.set(true);
-                }
-            }
+            mode.note_bare_name(first, true);
             return Some((Some(first.to_string()), ch_type));
         }
     }
@@ -2052,38 +1838,66 @@ mod tuple_field_name_tests {
     }
 
     #[test]
-    fn legacy_variant_order_normalizes_json_arguments() {
-        let input = "JSON(SKIP REGEXP 'z', SKIP `from`, max_dynamic_paths=13, \
-                     values Tuple(`from` UInt8,values Enum8('z'=2,'a'=1)), SKIP from, \
-                     `skip` UInt8, SKIP `a.b`, SKIP REGEXP 'a\\'b', max_dynamic_types=7)";
-        let expected = "JSON(max_dynamic_types=7, max_dynamic_paths=13, `skip` UInt8, \
-                        values Tuple(`from` UInt8, values Enum8('a' = 1, 'z' = 2)), \
-                        SKIP `a.b`, SKIP from, SKIP REGEXP 'a\\'b', SKIP REGEXP 'z')";
-        assert_eq!(
-            format_input_quoted_name(input, 0).as_deref(),
-            Some(expected)
-        );
-        assert_eq!(
-            format_input_quoted_name("JSON(max_dynamic_paths=1024, max_dynamic_types=32)", 0)
-                .as_deref(),
-            Some("JSON"),
-        );
+    fn legacy_variant_order_merges_duplicates_with_mixed_quoting() {
+        // Quoting is not part of the type, so the server merges these too.
+        for (input, expected) in [
+            (
+                "Variant(Tuple(from UInt8, values String), Tuple(from UInt8, `values` String))",
+                "Variant(Tuple(`from` UInt8, `values` String))",
+            ),
+            (
+                "Variant(Tuple(from Enum8('z'=2,'a'=1), values String), \
+                 Tuple(from Enum8('a'=1,'z'=2), `values` String))",
+                "Variant(Tuple(`from` Enum8('a' = 1, 'z' = 2), `values` String))",
+            ),
+        ] {
+            assert_eq!(parse_ch_type(input).unwrap().to_string(), expected);
+        }
     }
 
     #[test]
-    fn legacy_variant_order_rejects_mixed_quoting_in_duplicates() {
-        assert_eq!(
-            parse_ch_type(
-                "Variant(Tuple(from UInt8, values String), Tuple(from UInt8, `values` String))"
+    fn legacy_variant_order_covers_each_server_quoting_set() {
+        // Checked in `writeProbablyBackQuotedString`: 23.8 prints `table`,
+        // `select`, `from` and `values` bare, 25.8 quotes `table`, 26.3 also
+        // quotes `select`, and 26.8 quotes all of them.
+        for (input, accepted) in [
+            ("Variant(Tuple(a UInt8), Tuple(table UInt8))", false),
+            ("Variant(Tuple(a UInt8), Tuple(select UInt8))", false),
+            ("Variant(Tuple(a UInt8), Tuple(values UInt8))", false),
+            // Each keyword keeps the quoting its server gave it.
+            (
+                "Variant(Tuple(`table` UInt8, select UInt8), Tuple(a UInt8))",
+                true,
             ),
-            None,
-        );
-        assert_eq!(
-            parse_ch_type(
-                "Variant(Tuple(from Enum8('z'=2,'a'=1), values String), \
-                 Tuple(from Enum8('a'=1,'z'=2), `values` String))",
+            (
+                "Variant(Tuple(`select` UInt8, values UInt8), Tuple(a UInt8))",
+                true,
             ),
-            None,
+            (
+                "Variant(Tuple(a UInt8), Tuple(`select` UInt8, values UInt8))",
+                true,
+            ),
+        ] {
+            assert_eq!(parse_ch_type(input).is_some(), accepted, "{input}");
+        }
+    }
+
+    #[test]
+    fn sort_name_with_bare_leaves_only_listed_keywords_unquoted() {
+        let ty = parse_ch_type(
+            "JSON(SKIP REGEXP 'z', SKIP `from`, max_dynamic_paths=13, \
+             values Tuple(`from` UInt8, VALUES Enum8('z'=2,'a'=1)), SKIP from, \
+             `skip` UInt8, SKIP `a.b`, SKIP REGEXP 'a\\'b', max_dynamic_types=7)",
+        )
+        .unwrap();
+        let mut bare = crate::schema::BareKeywords::default();
+        bare.insert("Values");
+        bare.insert("skip");
+        assert_eq!(
+            ty.sort_name_with_bare(bare),
+            "JSON(max_dynamic_types=7, max_dynamic_paths=13, `skip` UInt8, \
+             values Tuple(`from` UInt8, VALUES Enum8('a' = 1, 'z' = 2)), \
+             SKIP `a.b`, SKIP `from`, SKIP REGEXP 'a\\'b', SKIP REGEXP 'z')"
         );
     }
 
@@ -2151,10 +1965,6 @@ mod tuple_field_name_tests {
     #[test]
     fn legacy_variant_order_keeps_function_parameters_opaque() {
         let function = "SimpleAggregateFunction(customEnum8('z' = 2, 'a' = 1), UInt64)";
-        assert_eq!(
-            format_input_quoted_name(function, 0).as_deref(),
-            Some(function)
-        );
         let ty = parse_ch_type(&format!("Variant(Tuple(values UInt8), {function})")).unwrap();
         assert_eq!(
             ty.to_string(),
@@ -2182,6 +1992,10 @@ mod tuple_field_name_tests {
             ),
             (
                 format!("Tuple(values {unsorted}), Tuple(values {sorted})"),
+                format!("Tuple(`values` {sorted})"),
+            ),
+            (
+                format!("Tuple(values {unsorted}), Tuple(`values` {sorted})"),
                 format!("Tuple(`values` {sorted})"),
             ),
             (
@@ -2215,8 +2029,6 @@ mod tuple_field_name_tests {
             "Tuple(x Enum8('z'=2,'a'=1), values UInt8), Tuple(x Enum8('a'=1,'z'=2), a UInt8)"
                 .into(),
             format!("Tuple(values {unsorted}), Tuple(a UInt8)"),
-            format!("Tuple(values {unsorted}), Tuple(`values` {sorted})"),
-            "Tuple(values UInt8), Tuple(`values` UInt8)".into(),
         ] {
             assert_eq!(parse_ch_type(&format!("Variant({declaration})")), None);
         }
