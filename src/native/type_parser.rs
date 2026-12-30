@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use crate::native::aggregate_function::aggregate_state_codec;
 use crate::native::protocol::MAX_TYPE_DEPTH;
 use crate::schema::{
-    ChType, GeoKind, IntervalKind, QBitElementType, GEOMETRY_EXPANSION_DEPTH,
+    BareKeywords, ChType, GeoKind, IntervalKind, QBitElementType, GEOMETRY_EXPANSION_DEPTH,
     JSON_DEFAULT_MAX_DYNAMIC_PATHS, JSON_DEFAULT_MAX_DYNAMIC_TYPES, JSON_MAX_DYNAMIC_PATHS,
     JSON_MAX_DYNAMIC_TYPES, JSON_MAX_TYPED_PATHS, QBIT_MAX_DIMENSION,
 };
@@ -37,7 +37,7 @@ use crate::schema::{
 /// (`print_pretty_type_names = 1`) parses to the same type as the canonical
 /// form. A Variant with bare field names that need quoting, such as `from`,
 /// `values` or `select`, is unsupported if quoting them changes the
-/// alternative order.
+/// alternative order at any level of that Variant.
 pub fn parse_ch_type(type_name: &str) -> Option<ChType> {
     parse_ch_type_depth(
         &normalize_type_whitespace(type_name),
@@ -72,7 +72,7 @@ pub(crate) fn parse_text_header(type_name: &str) -> Option<ChType> {
 
 #[derive(Clone, Copy)]
 enum TypeParseMode<'a> {
-    // Track bare names that need quoting within the current Variant.
+    // Share bare names throughout the outermost Variant declaration.
     Logical(Option<&'a Cell<BareNames>>),
     Wire,
     TextHeader,
@@ -81,7 +81,7 @@ enum TypeParseMode<'a> {
 /// Names in a Variant declaration spelled bare although the server now quotes them.
 #[derive(Clone, Copy, Default)]
 struct BareNames {
-    keywords: crate::schema::BareKeywords,
+    keywords: BareKeywords,
     /// Only a Tuple or Nested field turns the order check on. JSON paths just
     /// take part in it.
     has_field: bool,
@@ -263,7 +263,7 @@ fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -
             if parts.len() > u8::MAX as usize {
                 return None;
             }
-            if !matches!(mode, TypeParseMode::Logical(_)) {
+            let TypeParseMode::Logical(outer) = mode else {
                 let mut alternatives = Vec::with_capacity(parts.len());
                 let mut names = std::collections::HashSet::with_capacity(parts.len());
                 for part in parts {
@@ -278,24 +278,25 @@ fn parse_ch_type_depth(type_name: &str, depth: usize, mode: TypeParseMode<'_>) -
                     alternatives.push(ty);
                 }
                 return (!alternatives.is_empty()).then_some(ChType::Variant(alternatives));
-            }
-            let bare_names = Cell::new(BareNames::default());
+            };
+            // A later sibling can change how a keyword inside an earlier
+            // Variant is printed. Check all levels once the outermost one closes.
+            let local = Cell::new(BareNames::default());
+            let mode = TypeParseMode::Logical(Some(outer.unwrap_or(&local)));
             let mut alternatives = Vec::with_capacity(parts.len());
             for part in parts {
                 alternatives.push(parse_ch_type_depth(
                     part.trim_matches(' '),
                     depth + 1,
-                    TypeParseMode::Logical(Some(&bare_names)),
+                    mode,
                 )?);
             }
-            let bare_names = bare_names.get();
-            if let TypeParseMode::Logical(Some(outer)) = mode {
-                let mut merged = outer.get();
-                merged.keywords.merge(bare_names.keywords);
-                merged.has_field |= bare_names.has_field;
-                outer.set(merged);
+            let variant = ChType::Variant(normalize_variant_alternatives(alternatives)?);
+            let names = local.get();
+            if names.has_field && !variant_order_is_stable(&variant, names.keywords) {
+                return None;
             }
-            return normalize_variant_alternatives(alternatives, bare_names).map(ChType::Variant);
+            return Some(variant);
         }
     }
 
@@ -887,13 +888,7 @@ fn unsupported_type_name<const ENCODE: bool>(ch_type: &ChType) -> Option<String>
 }
 
 /// Sort and deduplicate a Variant declaration by full canonical type names.
-///
-/// A server that prints a keyword bare also sorts by that spelling, so reject
-/// the declaration if the names spelled bare in the input change the order.
-fn normalize_variant_alternatives(
-    alternatives: Vec<ChType>,
-    bare_names: BareNames,
-) -> Option<Vec<ChType>> {
+fn normalize_variant_alternatives(alternatives: Vec<ChType>) -> Option<Vec<ChType>> {
     let mut canonical = BTreeMap::new();
     for alternative in alternatives {
         // The server's `DataTypeVariant` constructor drops an alternative via
@@ -917,17 +912,46 @@ fn normalize_variant_alternatives(
     if !(1..=u8::MAX as usize).contains(&canonical.len()) {
         return None;
     }
-    let alternatives: Vec<ChType> = canonical.into_values().collect();
-    if bare_names.has_field {
-        let names: Vec<String> = alternatives
-            .iter()
-            .map(|ty| ty.sort_name_with_bare(bare_names.keywords))
-            .collect();
-        if names.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return None;
+    Some(canonical.into_values().collect())
+}
+
+/// A server that prints a keyword bare also sorts by that spelling. Check
+/// children first so their stored order is valid when printing a parent key.
+/// Any change would reassign discriminators, even if the parent order is stable.
+fn variant_order_is_stable(ty: &ChType, bare: BareKeywords) -> bool {
+    let stable = |child: &ChType| variant_order_is_stable(child, bare);
+    match ty {
+        ChType::Variant(alternatives) => {
+            if !alternatives.iter().all(stable) {
+                return false;
+            }
+            if alternatives.len() < 2 {
+                return true;
+            }
+            let mut previous = None;
+            for alternative in alternatives {
+                let name = alternative.sort_name_with_bare(bare);
+                if previous.as_ref().is_some_and(|prev| prev >= &name) {
+                    return false;
+                }
+                previous = Some(name);
+            }
+            true
         }
+        ChType::Nullable(inner)
+        | ChType::LowCardinality(inner)
+        | ChType::Array(inner)
+        | ChType::SimpleAggregateFunction { inner, .. } => stable(inner),
+        ChType::Map(key, value) => stable(key) && stable(value),
+        ChType::Tuple(fields) => fields.iter().all(|(_, ty)| stable(ty)),
+        ChType::Nested(fields)
+        | ChType::Json {
+            typed_paths: fields,
+            ..
+        } => fields.iter().all(|(_, ty)| stable(ty)),
+        ChType::AggregateFunction { arguments, .. } => arguments.iter().all(stable),
+        _ => true,
     }
-    Some(alternatives)
 }
 
 /// Whether `alternative`'s physical type is `Nothing` after resolving every
@@ -1785,6 +1809,31 @@ mod tuple_field_name_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn legacy_variant_order_checks_nested_discriminators_with_sibling_keywords() {
+        // The outer Array still precedes Tuple, but bare values sorts after a.
+        let input =
+            "Variant(Array(Variant(Tuple(`values` UInt8), Tuple(a UInt8))), Tuple(values UInt8))";
+        assert_eq!(parse_ch_type(input), None);
+        // Wire headers supply the discriminator order at both levels.
+        assert_eq!(
+            parse_wire_type(input).unwrap().to_string(),
+            "Variant(Array(Variant(Tuple(`values` UInt8), Tuple(a UInt8))), Tuple(`values` UInt8))"
+        );
+    }
+
+    #[test]
+    fn legacy_variant_order_waits_for_all_keywords_before_checking_nested_members() {
+        // Both quoted and both bare put from before values. Checking only
+        // the inner declaration would leave values quoted and reverse them.
+        let input = "Variant(Array(Variant(Tuple(from UInt8), Tuple(`values` UInt8))), \
+                     Tuple(values UInt8))";
+        assert_eq!(
+            parse_ch_type(input).unwrap().to_string(),
+            "Variant(Array(Variant(Tuple(`from` UInt8), Tuple(`values` UInt8))), Tuple(`values` UInt8))"
+        );
     }
 
     #[test]

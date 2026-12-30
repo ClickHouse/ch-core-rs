@@ -851,10 +851,6 @@ impl BareKeywords {
         self.0 |= quoted_keyword_bit(name);
     }
 
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.0 |= other.0;
-    }
-
     fn contains(self, name: &str) -> bool {
         self.0 & quoted_keyword_bit(name) != 0
     }
