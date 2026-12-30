@@ -480,7 +480,7 @@ fn write_state_prefix(
 /// uses FLATTENED word 3 (table order = physical child order) only when
 /// [`EncodeOptions::flattened_dynamic`] is set; otherwise it takes the V1/V2
 /// layout with an implicit empty `SharedVariant`, writing the type table and
-/// child prefixes in rendered-name order. The child
+/// child prefixes in canonical-name order. The child
 /// bodies remain bulk columns, so only the small type table is visited here and
 /// no per-row work is introduced.
 fn write_dynamic_state_prefix(
@@ -651,7 +651,7 @@ fn dynamic_wire_shape(col: &DynamicColumn, options: &EncodeOptions) -> DynamicWi
 /// for the implicit empty `SharedVariant` of a shared-less column.
 ///
 /// A column with a real shared child supplies the full wire order. A shared-less
-/// column uses rendered-name order with an implicit SharedVariant.
+/// column uses canonical name order with an implicit SharedVariant.
 fn dynamic_wire_order(col: &DynamicColumn) -> Vec<Option<usize>> {
     if col.shared_child_index().is_some() {
         return (0..col.children.len()).map(Some).collect();
@@ -660,13 +660,7 @@ fn dynamic_wire_order(col: &DynamicColumn) -> Vec<Option<usize>> {
         .children
         .iter()
         .enumerate()
-        .map(|(index, child)| {
-            let name = match child {
-                DynamicChild::Typed { ch_type, .. } => ch_type.to_string(),
-                DynamicChild::Shared(_) => "SharedVariant".to_string(),
-            };
-            (name, Some(index))
-        })
+        .map(|(index, child)| (child.canonical_sort_name(), Some(index)))
         .collect();
     order.push(("SharedVariant".to_string(), None));
     order.sort_unstable_by(|left, right| left.0.cmp(&right.0));

@@ -36,6 +36,48 @@ fn flattened_prefix(types: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn dynamic_decode_rejects_equivalent_enum_descriptors() {
+    let types = [
+        "Tuple(Enum16('z' = 2, 'a' = -300))",
+        "Tuple(Enum16('a' = -300, 'z' = 2))",
+    ];
+    for (mut body, routing) in [
+        (direct_prefix(1, &types), [1, 2, 2, 0, 2, 0]),
+        (direct_prefix(2, &types), [1, 2, 2, 0, 2, 0]),
+        (flattened_prefix(&types), [0, 1, 2, 0, 2, 0]),
+    ] {
+        body.extend_from_slice(&routing);
+        let bytes = BlockBuilder::new()
+            .header(1, 2)
+            .column_header("v", "Dynamic")
+            .raw_bytes(&body)
+            .build();
+        assert!(matches!(
+            decode_all_bytes(&bytes, &DecodeOptions::default()),
+            Err(DecodeError::InvalidDynamic { reason, .. }) if reason.contains("duplicate canonical runtime type")
+        ));
+    }
+
+    let mut body = 2u64.to_le_bytes().to_vec();
+    write_varint(&mut body, types.len() as u64);
+    for name in types {
+        crate::native::type_binary::write_binary_type(&mut body, &parse_ch_type(name).unwrap());
+    }
+    body.extend_from_slice(&0u64.to_le_bytes());
+    // SharedVariant precedes both Tuple children in the direct table.
+    body.extend_from_slice(&[1, 2, 2, 0, 2, 0]);
+    let bytes = BlockBuilder::new()
+        .header(1, 2)
+        .raw_bytes(&[1, b'v', 0x2b, 32])
+        .raw_bytes(&body)
+        .build();
+    assert!(matches!(
+        decode_all_bytes_binary_types(&bytes, &DecodeOptions::default()),
+        Err(DecodeError::InvalidDynamic { reason, .. }) if reason.contains("duplicate canonical runtime type")
+    ));
+}
+
+#[test]
 fn dynamic_decode_rejects_table_crossing_shared_variant_boundary() {
     use crate::native::stream_decoder::BlockScanner;
 

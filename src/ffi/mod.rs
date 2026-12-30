@@ -294,15 +294,6 @@ fn dynamic_export_plan_over_limit(dynamic: &DynamicExportPlan) -> Option<usize> 
     })
 }
 
-/// Canonical exported child name of one block-local Dynamic child, the same
-/// name [`DynamicColumn::try_new`] and the stream's child unification key on.
-fn dynamic_child_name(child: &DynamicChild) -> String {
-    match child {
-        DynamicChild::Typed { ch_type, .. } => ch_type.to_string(),
-        DynamicChild::Shared(_) => "SharedVariant".to_string(),
-    }
-}
-
 /// Validate every Dynamic node in `col` for export, searching recursively
 /// through every place the standalone array/schema export descends: dictionary
 /// values, list/map elements, tuple fields, Variant alternatives, and Dynamic
@@ -347,7 +338,7 @@ fn check_dynamic_column_export(c: &DynamicColumn) -> Result<(), ExportError> {
     }
     let mut names = std::collections::HashSet::with_capacity(c.children.len());
     for child in &c.children {
-        let name = dynamic_child_name(child);
+        let name = child.canonical_sort_name();
         if !names.insert(name.clone()) {
             return Err(ExportError::DynamicDuplicateChild { name });
         }
@@ -497,7 +488,7 @@ fn build_dynamic_plan(
     for &(chunk, column) in columns {
         let mut names = std::collections::HashSet::with_capacity(column.children.len());
         for child in &column.children {
-            let name = dynamic_child_name(child);
+            let name = child.canonical_sort_name();
             if !names.insert(name.clone()) {
                 return Err(ExportError::DynamicDuplicateChild { name });
             }
@@ -533,7 +524,7 @@ fn build_dynamic_plan(
                 // Every child was discovered above; `u32::MAX` is unreachable
                 // and would only route rows to NULL.
                 global_by_name
-                    .get(dynamic_child_name(child).as_str())
+                    .get(child.canonical_sort_name().as_str())
                     .copied()
                     .unwrap_or(u32::MAX)
             })

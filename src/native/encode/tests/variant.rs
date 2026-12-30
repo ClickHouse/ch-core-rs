@@ -42,6 +42,88 @@ fn variant_encode_preserves_supplied_order() {
 }
 
 #[test]
+fn variant_encode_uses_parsed_enum_discriminators() {
+    let enum8 = |value| Column::Enum8(PrimitiveColumn::new(vec![value]));
+    let tuple = |value| Column::Tuple(TupleColumn::new(vec![enum8(value)], 1));
+    for (names, children) in [
+        (
+            ["Enum8('z' = 2, 'a' = 1)", "Enum8('m' = 1, 'n' = 2)"],
+            vec![enum8(2), enum8(1)],
+        ),
+        (
+            [
+                "Tuple(Enum8('z' = 2, 'a' = 1))",
+                "Tuple(Enum8('m' = 1, 'n' = 2))",
+            ],
+            vec![tuple(2), tuple(1)],
+        ),
+    ] {
+        let declaration = format!("Variant({}, {})", names[0], names[1]);
+        let ch_type = parse_ch_type(&declaration).unwrap();
+        let ChType::Variant(alternatives) = &ch_type else {
+            panic!("expected Variant");
+        };
+        let discriminators = names.map(|name| {
+            alternatives
+                .iter()
+                .position(|ty| ty.to_string() == name)
+                .unwrap() as u8
+        });
+        let column = VariantColumn::try_new(&discriminators, children).unwrap();
+        let batch = ColBatch::new(
+            Schema::new(vec![Field {
+                name: "v".into(),
+                ch_type,
+            }]),
+            vec![Column::Variant(column)],
+            2,
+        );
+
+        let mut expected = 0u64.to_le_bytes().to_vec(); // BASIC mode
+        expected.extend_from_slice(&[0, 1]); // 'a' sorts before 'm' once entries are in value order
+        expected.extend_from_slice(&[2, 1]); // dense enum values
+        for encode in [encode_block, encode_block_binary_types] {
+            let bytes = encode(&batch, &EncodeOptions::default()).unwrap();
+            assert!(bytes.ends_with(&expected), "{declaration}");
+        }
+    }
+}
+
+#[test]
+fn variant_encode_rejects_equivalent_enums() {
+    for (width, child) in [
+        ("Enum8", Column::Enum8(PrimitiveColumn::new(vec![-1]))),
+        ("Enum16", Column::Enum16(PrimitiveColumn::new(vec![-1]))),
+    ] {
+        for tuple in [false, true] {
+            let alternatives = ["'a' = -1, 'z' = 2", "'z' = 2, 'a' = -1"].map(|entries| {
+                let ty = parse_ch_type(&format!("{width}({entries})")).unwrap();
+                if tuple {
+                    ChType::Tuple(vec![(None, ty)])
+                } else {
+                    ty
+                }
+            });
+            let values = if tuple {
+                Column::Tuple(TupleColumn::new(vec![child.clone()], 1))
+            } else {
+                child.clone()
+            };
+            let mut batch = variant_batch();
+            batch.schema.fields[0].ch_type = ChType::Variant(alternatives.into());
+            batch.columns[0] = Column::Variant(
+                VariantColumn::try_new(&[0, 1], vec![values.clone(), values]).unwrap(),
+            );
+            batch.num_rows = 2;
+            assert!(matches!(
+                encode_block(&batch, &EncodeOptions::default()),
+                Err(EncodeError::UnsupportedType { .. })
+            ));
+        }
+    }
+}
+
+#[test]
 fn variant_encode_rejects_duplicates_as_unsupported() {
     let mut batch = variant_batch();
     for (alternative, child) in [

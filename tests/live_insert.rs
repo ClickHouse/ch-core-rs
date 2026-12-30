@@ -1657,6 +1657,42 @@ fn tuple_keyword_fields_roundtrip_through_server() {
 }
 
 #[test]
+#[ignore = "requires a live ClickHouse server; run on 25.3, 26.3, 26.8 and 26.12"]
+fn nested_variant_keyword_order_matches_server() {
+    let server = Server::from_env();
+    for wrapper in [
+        "Array(",
+        "Tuple(x ",
+        "Map(String, ",
+        "Nested(x ",
+        "JSON(x ",
+        "AggregateFunction(count, ",
+    ] {
+        for field in ["a", "from"] {
+            let input = format!(
+                "Variant({wrapper}Variant(Tuple(`values` UInt8), Tuple({field} UInt8))), Tuple(values UInt8))"
+            );
+            let name = server.select_with_params(
+                &format!("SELECT toTypeName(CAST(NULL AS {input})) FORMAT TSVRaw"),
+                "?allow_suspicious_variant_types=1&print_pretty_type_names=0",
+            );
+            let name = std::str::from_utf8(&name).unwrap().trim_end();
+            let wire = parse_wire_type(name).unwrap();
+            // Reparse with current quoting. Only older servers put a before
+            // values. All versions put from before values.
+            let current = parse_ch_type(&wire.to_string()).unwrap();
+            let swapped = field == "a" && !name.contains("`values`");
+            assert_eq!(wire != current, swapped, "{name}");
+            assert_eq!(
+                parse_ch_type(&input),
+                (field == "from").then_some(wire),
+                "{input}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a live ClickHouse server; run on 26.3 and 26.8"]
 fn variant_keyword_member_order_roundtrips_through_server() {
     let server = Server::from_env();
